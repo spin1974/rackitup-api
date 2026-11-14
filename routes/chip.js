@@ -9,6 +9,11 @@
 // row, born soft-deleted (deleted_at set) and tagged with player.guest_tournament_id, so every existing Players DB list,
 // standings and lifetime-stats query (all filter deleted_at IS NULL) never sees it. A One Off never reaches status 'finished',
 // so chip_player_stats / tag standings / public stats are never written for it — and PUT status 'finished' is refused for one.
+//
+// 2026-11-14 -- NEXT FREE TABLE (short tables): chip_matches.table_number 0 means "drawn, waiting for a table". POST
+// .../matches accepts 0; new PUT .../matches/:matchId/table assigns the real table (409 if another in-progress match in the
+// tournament is on it); the result PUT refuses a match that is still on table 0. Frontend: chip-tournament.html v0.1.62,
+// mobile v0.2.5.
 const express = require('express');
 const router  = express.Router();
 
@@ -600,8 +605,11 @@ router.post('/hall/chip-tournaments/:id/finish-one-off', requireAuth, requireHal
 router.post('/hall/chip-tournaments/:id/matches', requireAuth, requireHallAdmin, async (req, res) => {
   const { id } = req.params;
   const { round_seq, table_number, p1_player_id, p2_player_id, breaker_player_id } = req.body;
-  if (!round_seq || !table_number || !p1_player_id || !p2_player_id || !breaker_player_id) {
-    return res.status(400).json({ error: 'round_seq, table_number, p1_player_id, p2_player_id, breaker_player_id are required' });
+  // 2026-11-14: table_number 0 = drawn but waiting for the next free table (short tables). Assigned later with
+  // PUT .../matches/:matchId/table.
+  const tableNum = Number(table_number);
+  if (!round_seq || table_number == null || !Number.isInteger(tableNum) || tableNum < 0 || !p1_player_id || !p2_player_id || !breaker_player_id) {
+    return res.status(400).json({ error: 'round_seq, table_number (0 = next free table), p1_player_id, p2_player_id, breaker_player_id are required' });
   }
   try {
     const check = await pool.query(`SELECT tournament_id, status FROM chip_tournaments WHERE tournament_id = $1 AND poolhall_id = $2`, [id, req.hallId]);
@@ -610,7 +618,7 @@ router.post('/hall/chip-tournaments/:id/matches', requireAuth, requireHallAdmin,
     const result = await pool.query(
       `INSERT INTO chip_matches (tournament_id, round_seq, table_number, p1_id, p2_id, breaker_id, status, created_at)
        VALUES ($1, $2, $3, $4, $5, $6, 'playing', NOW()) RETURNING match_id`,
-      [id, round_seq, table_number, p1_player_id, p2_player_id, breaker_player_id]
+      [id, round_seq, tableNum, p1_player_id, p2_player_id, breaker_player_id]
     );
     res.status(201).json({ match_id: result.rows[0].match_id });
   } catch (err) {
@@ -666,16 +674,45 @@ router.delete('/hall/chip-tournaments/:id/matches/:matchId', requireAuth, requir
   }
 });
 
-router.put('/hall/chip-tournaments/:id/matches/:matchId', requireAuth, requireHallAdmin, async (req, res) => {
+// 2026-11-14: give a queued match (table_number 0) its table once one frees up. Refuses a table that another
+// in-progress match in the same tournament is already on, so two devices can't hand the same table out twice.
+router.put('/hall/chip-tournaments/:id/matches/:matchId/table', requireAuth, requireHallAdmin, async (req, res) => {
   const { id, matchId } = req.params;
-  const { winner_player_id, loser_player_id, winner_chips, loser_chips, winner_wins, loser_losses, winner_status, loser_status, loser_finish_position } = req.body;
-  if (!winner_player_id || !loser_player_id) return res.status(400).json({ error: 'winner_player_id and loser_player_id are required' });
+  const tableNum = Number(req.body && req.body.table_number);
+  if (!Number.isInteger(tableNum) || tableNum < 1) return res.status(400).json({ error: 'table_number (1 or more) is required' });
   try {
     const check = await pool.query(
       `SELECT cm.match_id, cm.status FROM chip_matches cm JOIN chip_tournaments ct ON ct.tournament_id = cm.tournament_id
        WHERE cm.match_id = $1 AND cm.tournament_id = $2 AND ct.poolhall_id = $3`, [matchId, id, req.hallId]
     );
     if (check.rows.length === 0) return res.status(404).json({ error: 'Match not found' });
+    if (check.rows[0].status !== 'playing') return res.status(409).json({ error: 'Match is not in progress' });
+    const result = await pool.query(
+      `UPDATE chip_matches SET table_number = $1
+        WHERE match_id = $2 AND tournament_id = $3
+          AND NOT EXISTS (SELECT 1 FROM chip_matches o
+                           WHERE o.tournament_id = $4 AND o.status = 'playing' AND o.table_number = $5 AND o.match_id <> $6)
+        RETURNING match_id, table_number`,
+      [tableNum, matchId, id, id, tableNum, matchId]
+    );
+    if (result.rows.length === 0) return res.status(409).json({ error: `Table ${tableNum} is already in use` });
+    res.json({ match_id: result.rows[0].match_id, table_number: result.rows[0].table_number });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.put('/hall/chip-tournaments/:id/matches/:matchId', requireAuth, requireHallAdmin, async (req, res) => {
+  const { id, matchId } = req.params;
+  const { winner_player_id, loser_player_id, winner_chips, loser_chips, winner_wins, loser_losses, winner_status, loser_status, loser_finish_position } = req.body;
+  if (!winner_player_id || !loser_player_id) return res.status(400).json({ error: 'winner_player_id and loser_player_id are required' });
+  try {
+    const check = await pool.query(
+      `SELECT cm.match_id, cm.status, cm.table_number FROM chip_matches cm JOIN chip_tournaments ct ON ct.tournament_id = cm.tournament_id
+       WHERE cm.match_id = $1 AND cm.tournament_id = $2 AND ct.poolhall_id = $3`, [matchId, id, req.hallId]
+    );
+    if (check.rows.length === 0) return res.status(404).json({ error: 'Match not found' });
+    if (check.rows[0].status === 'playing' && Number(check.rows[0].table_number) === 0) return res.status(409).json({ error: 'Match is still waiting for a table' });
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
