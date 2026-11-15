@@ -10,6 +10,10 @@
 // standings and lifetime-stats query (all filter deleted_at IS NULL) never sees it. A One Off never reaches status 'finished',
 // so chip_player_stats / tag standings / public stats are never written for it — and PUT status 'finished' is refused for one.
 //
+// 2026-11-15 -- SETUP SAVES: PUT /hall/chip-tournaments/:id merges `config` at the top level instead of replacing it (the desktop
+// Setup tab saves one section at a time); PUT .../players/:playerId accepts starting_chips (1-20, setup only, 409 after start) and
+// returns starting_chips + current_chips. Frontend: chip-tournament.html v0.1.63.
+//
 // 2026-11-14 -- NEXT FREE TABLE (short tables): chip_matches.table_number 0 means "drawn, waiting for a table". POST
 // .../matches accepts 0; new PUT .../matches/:matchId/table assigns the real table (409 if another in-progress match in the
 // tournament is on it); the result PUT refuses a match that is still on table 0. Frontend: chip-tournament.html v0.1.62,
@@ -136,9 +140,12 @@ router.put('/hall/chip-tournaments/:id', requireAuth, requireHallAdmin, async (r
     let started_at = row.started_at, finished_at = row.finished_at;
     if (status === 'running' && !started_at) started_at = new Date();
     if (status === 'finished' && !finished_at) finished_at = new Date();
+    // 2026-11-15: config is MERGED at the top level (jsonb ||), not replaced — the desktop Setup tab saves one section at
+    // a time ({tables} / {entry} / {payouts} / {rating_chips} / {default_chips}). A full config (create, the phone's Save
+    // Setup) still lands whole, because every key it sends overwrites. fargo_config is still replaced as a whole.
     const result = await client.query(
       `UPDATE chip_tournaments SET name = COALESCE($1, name), status = COALESCE($2, status),
-       config = COALESCE($3, config), fargo_config = COALESCE($4, fargo_config),
+       config = COALESCE(config, '{}'::jsonb) || COALESCE($3::jsonb, '{}'::jsonb), fargo_config = COALESCE($4, fargo_config),
        started_at = $5, finished_at = $6
        WHERE tournament_id = $7 AND poolhall_id = $8
        RETURNING tournament_id, poolhall_id, name, status, config, fargo_config, is_one_off, created_at, started_at, finished_at`,
@@ -505,17 +512,26 @@ router.delete('/hall/chip-tournaments/:id/players/:playerId', requireAuth, requi
 
 router.put('/hall/chip-tournaments/:id/players/:playerId', requireAuth, requireHallAdmin, async (req, res) => {
   const { id, playerId } = req.params;
-  const { status, finish_position, current_chips, wins, losses, payout } = req.body;
+  const { status, finish_position, current_chips, wins, losses, payout, starting_chips } = req.body;
+  // 2026-11-15: starting_chips (1-20) can be changed while the tournament is still in setup (Save & apply / the chips box);
+  // once it is running a player's chips only change through results.
+  let startChips = null;
+  if (starting_chips != null) {
+    startChips = Number(starting_chips);
+    if (!Number.isInteger(startChips) || startChips < 1 || startChips > 20) return res.status(400).json({ error: 'starting_chips must be a whole number from 1 to 20' });
+  }
   try {
-    const check = await pool.query(`SELECT tournament_id FROM chip_tournaments WHERE tournament_id = $1 AND poolhall_id = $2`, [id, req.hallId]);
+    const check = await pool.query(`SELECT tournament_id, status FROM chip_tournaments WHERE tournament_id = $1 AND poolhall_id = $2`, [id, req.hallId]);
     if (check.rows.length === 0) return res.status(404).json({ error: 'Tournament not found' });
+    if (startChips !== null && check.rows[0].status !== 'setup') return res.status(409).json({ error: 'Starting chips can only be changed before the tournament starts' });
     const result = await pool.query(
       `UPDATE chip_tournament_players SET status = COALESCE($1, status), finish_position = COALESCE($2, finish_position),
        current_chips = COALESCE($3, current_chips), wins = COALESCE($4, wins), losses = COALESCE($5, losses),
-       payout = COALESCE($6, payout)
-       WHERE tournament_id = $7 AND player_id = $8 RETURNING id, player_id, status, finish_position, payout`,
+       payout = COALESCE($6, payout), starting_chips = COALESCE($9, starting_chips)
+       WHERE tournament_id = $7 AND player_id = $8
+       RETURNING id, player_id, status, finish_position, payout, starting_chips, current_chips`,
       [status || null, finish_position || null, current_chips ?? null, wins ?? null, losses ?? null,
-       payout != null ? payout : null, id, playerId]
+       payout != null ? payout : null, id, playerId, startChips]
     );
     if (result.rows.length === 0) return res.status(404).json({ error: 'Player not in tournament' });
     res.json({ player: result.rows[0] });
