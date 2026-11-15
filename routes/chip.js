@@ -13,6 +13,8 @@
 // 2026-11-15 -- SETUP SAVES: PUT /hall/chip-tournaments/:id merges `config` at the top level instead of replacing it (the desktop
 // Setup tab saves one section at a time); PUT .../players/:playerId accepts starting_chips (1-20, setup only, 409 after start) and
 // returns starting_chips + current_chips. Frontend: chip-tournament.html v0.1.63.
+// Same day: PUT .../matches/:matchId/table also refuses (409) while one of the match's players is still at a table in another
+// in-progress match (a match drawn early waits for that result). Frontend v0.1.65 / mobile v0.2.6.
 //
 // 2026-11-14 -- NEXT FREE TABLE (short tables): chip_matches.table_number 0 means "drawn, waiting for a table". POST
 // .../matches accepts 0; new PUT .../matches/:matchId/table assigns the real table (409 if another in-progress match in the
@@ -703,6 +705,15 @@ router.put('/hall/chip-tournaments/:id/matches/:matchId/table', requireAuth, req
     );
     if (check.rows.length === 0) return res.status(404).json({ error: 'Match not found' });
     if (check.rows[0].status !== 'playing') return res.status(409).json({ error: 'Match is not in progress' });
+    // 2026-11-15: a match drawn early (Draw Round N now) waits while one of its players is still at a table in another match.
+    const busy = await pool.query(
+      `SELECT o.table_number FROM chip_matches me
+         JOIN chip_matches o ON o.tournament_id = me.tournament_id AND o.match_id <> me.match_id
+        WHERE me.match_id = $1 AND o.status = 'playing' AND o.table_number > 0
+          AND (o.p1_id IN (me.p1_id, me.p2_id) OR o.p2_id IN (me.p1_id, me.p2_id))
+        LIMIT 1`, [matchId]
+    );
+    if (busy.rows.length) return res.status(409).json({ error: `A player in this match is still playing at table ${busy.rows[0].table_number}` });
     const result = await pool.query(
       `UPDATE chip_matches SET table_number = $1
         WHERE match_id = $2 AND tournament_id = $3
