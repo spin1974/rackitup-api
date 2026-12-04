@@ -95,55 +95,83 @@ for (const f of formats) {
   });
 }
 
-test('round 1 never pairs two byes, and byes are spread over the draw', () => {
-  for (let n = 2; n <= 128; n++) {
-    const s = K.buildBracket({ entrants: ids(n), format: 'double' });
-    const w1 = Object.values(s.matches).filter(m => m.bracket === 'W' && m.round === 1);
-    for (const m of w1) assert.ok(!(m.slots[0].bye && m.slots[1].bye), `n=${n} ${m.code} has two byes`);
-    assert.equal(w1.filter(m => m.is_bye).length, K.nextPow2(n) - n, `n=${n} bye count`);
-  }
-});
-
-test('double: a drop-in never lands on someone they could have just beaten (all sizes)', () => {
-  // Structural check: for each one-loss drop-in spot, the winners-side match the drop-in comes from
-  // must not be the one that beat any player who can be sitting in that spot, for the most recent
-  // winners round. Only unavoidable when exactly one player drops in (the one-loss final).
-  for (let n = 3; n <= 256; n++) {
-    const s = K.buildBracket({ entrants: ids(n), format: 'double' });
-    const k = s.rounds;
-    for (let m = 1; m <= k - 1; m++) {
-      const drops = Object.values(s.matches).filter(x => x.bracket === 'L' && x.round === 2 * m);
-      if (drops.length === 1) continue;
-      for (const d of drops) {
-        const fromW = d.slots[1].from.code;                  // W{m+1}-j
-        const j = Number(fromW.split('-')[1]);
-        const beaten = [`W${m}-${2 * j - 1}`, `W${m}-${2 * j}`];  // its last two winners-side matches
-        // Who can be in slot 0: losers of which W{m} matches?
-        const seen = new Set();
-        const walk = code => { for (const sl of s.matches[code].slots) { if (!sl.from) continue; if (sl.from.outcome === 'loser') seen.add(sl.from.code); else walk(sl.from.code); } };
-        walk(d.slots[0].from.code);
-        for (const b of beaten) assert.ok(!seen.has(b), `n=${n}: ${d.code} can be a rematch with a ${b} loser`);
+test('byes only when a round has an odd number of players — at most one per round (v0.2.0)', () => {
+  for (const f of formats) {
+    for (let n = 2; n <= 256; n++) {
+      const s = K.buildBracket({ entrants: ids(n), ...f });
+      const rounds = new Map();
+      for (const m of Object.values(s.matches)) {
+        if (m.bracket !== 'W' && m.bracket !== 'L') continue;
+        const key = m.bracket + m.round;
+        if (!rounds.has(key)) rounds.set(key, []);
+        rounds.get(key).push(m);
+      }
+      for (const [key, list] of rounds) {
+        const byes = list.filter(m => m.slots.some(sl => sl.bye));
+        assert.ok(byes.length <= 1, `n=${n} ${key}: ${byes.length} byes`);
+        const players = list.length * 2 - byes.length;
+        assert.equal(byes.length, players % 2, `n=${n} ${key}: ${players} players, ${byes.length} byes`);
+      }
+      const w1 = rounds.get('W1');
+      assert.equal(w1.length, Math.ceil(n / 2), `n=${n}: round 1 matches`);
+      assert.equal(w1.filter(m => m.is_bye).length, n % 2, `n=${n}: round 1 byes`);
+      // The winners-side bye never goes to the player who just had one.
+      const wByes = Object.values(s.matches).filter(m => m.bracket === 'W' && m.slots[1].bye);
+      for (const b of wByes) {
+        const next = wByes.find(x => x.round === b.round + 1);
+        if (next) assert.notEqual(next.slots[0].from && next.slots[0].from.code, b.code, `n=${n}: ${b.code} bye twice running`);
       }
     }
   }
+  // Chris's example: 10 players → 5 round-1 matches, no byes.
+  const ten = K.buildBracket({ entrants: ids(10), format: 'double' });
+  const w1 = Object.values(ten.matches).filter(m => m.bracket === 'W' && m.round === 1);
+  assert.equal(w1.length, 5);
+  assert.ok(w1.every(m => !m.is_bye && m.status === 'ready'));
 });
 
 test('double: simulated nights have no immediate rematches on the one-loss side', () => {
-  for (let n = 5; n <= 128; n++) {
-    for (let t = 0; t < 3; t++) {
+  // "Immediate" = the two players' previous real match was against each other. Only checked in one-loss
+  // rounds with more than one match (a round with a single match has no choice — e.g. 3 players).
+  let checked = 0;
+  for (let n = 4; n <= 128; n++) {
+    for (let t = 0; t < 4; t++) {
       const rnd = rngFrom(n * 31 + t);
       const s = K.buildBracket({ entrants: K.randomDrawOrder(ids(n), x => Math.floor(rnd() * x)), format: 'double' });
       const results = playOut(s, rnd);
-      const lastMet = new Map();   // player -> opponent in their previous real match
+      const lastMet = new Map();
       for (const r of results) {
         const m = s.matches[r.code];
-        if (m.bracket === 'L' && m.round % 2 === 0 && Object.values(s.matches).filter(x => x.bracket === 'L' && x.round === m.round).length > 1) {
-          assert.notEqual(lastMet.get(r.winner), r.loser, `n=${n}: ${r.code} immediate rematch`);
+        const roundSize = Object.values(s.matches).filter(x => x.bracket === m.bracket && x.round === m.round && !x.is_bye).length;
+        if (m.bracket === 'L' && roundSize > 1) {
+          checked++;
+          assert.notEqual(lastMet.get(r.winner), r.loser, `n=${n} t=${t}: ${r.code} immediate rematch`);
         }
         lastMet.set(r.winner, r.loser); lastMet.set(r.loser, r.winner);
       }
     }
   }
+  assert.ok(checked > 1000);
+});
+
+test('double: one-loss pairings avoid any winners-side rematch where the bracket allows it', () => {
+  // Count, over many draws, how often two players meet on the one-loss side after already meeting on the
+  // winners side. Some are unavoidable in small fields; it must stay rare.
+  let meetings = 0, repeats = 0;
+  for (let n = 6; n <= 64; n++) {
+    for (let t = 0; t < 3; t++) {
+      const rnd = rngFrom(n * 7 + t);
+      const s = K.buildBracket({ entrants: K.randomDrawOrder(ids(n), x => Math.floor(rnd() * x)), format: 'double' });
+      const results = playOut(s, rnd);
+      const metW = new Set();
+      for (const r of results) {
+        const key = [r.winner, r.loser].sort().join('-');
+        if (s.matches[r.code].bracket === 'W') metW.add(key);
+        if (s.matches[r.code].bracket === 'L') { meetings++; if (metW.has(key)) repeats++; }
+      }
+    }
+  }
+  assert.ok(repeats / meetings < 0.03, `${repeats} of ${meetings} one-loss matches were winners-side rematches`);
 });
 
 test('true double: F1 won by the winners side voids the if match; won by the one-loss side opens it', () => {
