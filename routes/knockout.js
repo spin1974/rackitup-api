@@ -1,5 +1,7 @@
 // routes/knockout.js — Knockout (single / double elimination): hall admin + public routes.
-// v0.1.0 · buildStamp 2026-12-03
+// v0.1.1 · buildStamp 2026-12-03
+// v0.1.1: two handicap error messages say "A side / B side races" (the two halves of a double are called A side and B side
+//         to players; config keys stay race.winners / race.losers and match codes stay W… / L…).
 // Mounted from server.js with:  app.use(require('./routes/knockout'));
 // Needs migrations/2026-11-29_knockout.sql run first (DB → API → frontend).
 //
@@ -116,12 +118,12 @@ function normalizeConfig(input) {
   if (!Array.isArray(h.bands)) throw httpErr(400, 'handicap.bands must be a list');
   for (const b of h.bands) {
     if (!b || typeof b.min !== 'number' || typeof b.max !== 'number' || b.min > b.max || !isRacePair(b)) {
-      throw httpErr(400, 'Each handicap band needs min ≤ max and whole-number winners / losers races');
+      throw httpErr(400, 'Each handicap band needs min ≤ max and whole-number A side / B side races');
     }
   }
   if (!h.tiers || typeof h.tiers !== 'object' || Array.isArray(h.tiers)) throw httpErr(400, 'handicap.tiers must be an object');
   for (const [k, v] of Object.entries(h.tiers)) {
-    if (!TIER_LETTERS.includes(k) || !isRacePair(v)) throw httpErr(400, 'handicap.tiers takes A–D, each with winners / losers races');
+    if (!TIER_LETTERS.includes(k) || !isRacePair(v)) throw httpErr(400, 'handicap.tiers takes A–D, each with A side / B side races');
   }
   if (!Array.isArray(c.tables) || !c.tables.every(t => Number.isInteger(t) && t >= 1 && t <= 999)) {
     throw httpErr(400, 'tables must be a list of table numbers');
