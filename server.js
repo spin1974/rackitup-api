@@ -979,6 +979,7 @@ app.put('/hall/event-tags/:id', requireAuth, requireHallAdmin, async (req, res) 
 app.use(require('./routes/chip'));
 app.use(require('./routes/league-admin'));   // 2026-10-12 — DELETE /hall/leagues/:id (any status, password-confirmed) + delete-preview
 app.use(require('./routes/digitalpool'));     // 2026-10-23 — read-only proxy for DigitalPool.com public tournament data (hall TV board)
+app.use(require('./routes/knockout'));        // 2026-12-03 — Knockout (single / double elimination): hall admin + public bracket page. Needs migrations/2026-11-29_knockout.sql
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // ROUND ROBIN TOURNAMENT ENDPOINTS
