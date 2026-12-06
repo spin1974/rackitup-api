@@ -1,5 +1,7 @@
 // routes/knockout.js — Knockout (single / double elimination): hall admin + public routes.
-// v0.1.1 · buildStamp 2026-12-03
+// v0.1.2 · buildStamp 2026-12-06
+// v0.1.2: public route also sends each match's loser_id, winner_to_slot / loser_to_slot and started_at / finished_at
+//         (for reports/knockout.html: "Winner of W1-2" on the right slot, results newest first). Additive only.
 // v0.1.1: two handicap error messages say "A side / B side races" (the two halves of a double are called A side and B side
 //         to players; config keys stay race.winners / race.losers and match codes stay W… / L…).
 // Mounted from server.js with:  app.use(require('./routes/knockout'));
@@ -1123,8 +1125,9 @@ router.get('/public/knockout-tournaments/:publicId', route(async (req, res) => {
     matches: matches.filter(m => shown.has(m.tier_idx)).map(m => ({
       tier_idx: m.tier_idx, code: m.code, bracket: m.bracket, round: m.round, position: m.position,
       p1_id: m.p1_id, p2_id: m.p2_id, p1_bye: m.p1_bye, p2_bye: m.p2_bye, p1_race: m.p1_race, p2_race: m.p2_race,
-      winner_id: m.winner_id, p1_games: m.p1_games, p2_games: m.p2_games, is_bye: m.is_bye, status: m.status,
-      table_number: m.table_number, winner_to: m.winner_to, loser_to: m.loser_to
+      winner_id: m.winner_id, loser_id: m.loser_id, p1_games: m.p1_games, p2_games: m.p2_games, is_bye: m.is_bye, status: m.status,
+      table_number: m.table_number, winner_to: m.winner_to, winner_to_slot: m.winner_to_slot,
+      loser_to: m.loser_to, loser_to_slot: m.loser_to_slot, started_at: m.started_at, finished_at: m.finished_at
     }))
   });
 }));
