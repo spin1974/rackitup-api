@@ -1,5 +1,7 @@
 // routes/knockout.js — Knockout (single / double elimination): hall admin + public routes.
-// v0.1.2 · buildStamp 2026-12-06
+// v0.1.3 · buildStamp 2026-12-12
+// v0.1.3: public short names — when two players share a first name AND last initial (Bob Baker / Bob Bador) the public
+//         page shows enough of the last name to tell them apart ("Bob Bak." / "Bob Bad."); everyone else unchanged
 // v0.1.2: public route also sends each match's loser_id, winner_to_slot / loser_to_slot and started_at / finished_at
 //         (for reports/knockout.html: "Winner of W1-2" on the right slot, results newest first). Additive only.
 // v0.1.1: two handicap error messages say "A side / B side races" (the two halves of a double are called A side and B side
@@ -1071,17 +1073,30 @@ router.post('/hall/knockout-tournaments/:id/finish', requireAuth, requireHallAdm
 // Public — bracket page behind the QR code. No ratings, no payouts, short names only (PII rule, context_core.md).
 // ═══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════
 
-// First name alone when unique across the event, else first name + last-name initial(s). Same rule as Round Robin's.
+// First name alone when unique across the event. When first names clash: first name + last-name initial(s), as Round
+// Robin does — and if two of them would still read the same (Bob Baker / Bob Bador → "Bob B."), just enough of the
+// last name to tell them apart ("Bob Bak." / "Bob Bad."). Identical full names stay identical (nothing more to show).
 function shortNames(players) {
-  const count = new Map();
-  for (const p of players) { const f = (p.first_name || '').trim(); count.set(f, (count.get(f) || 0) + 1); }
+  const first = p => (p.first_name || '').trim();
+  const last = p => (p.last_name || '').trim();
+  const groups = new Map();
+  for (const p of players) { const k = first(p).toLowerCase(); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(p); }
   const out = new Map();
-  for (const p of players) {
-    const f = (p.first_name || '').trim();
-    if (count.get(f) > 1) {
-      const initials = (p.last_name || '').trim().split(/\s+/).filter(Boolean).map(w => w[0].toUpperCase() + '.').join('');
-      out.set(p.player_id, initials ? `${f} ${initials}` : f);
-    } else out.set(p.player_id, f);
+  for (const group of groups.values()) {
+    if (group.length === 1) { out.set(group[0].player_id, first(group[0])); continue; }
+    const initialsOf = p => last(p).split(/\s+/).filter(Boolean).map(w => w[0].toUpperCase() + '.').join('');
+    const count = new Map();
+    for (const p of group) { const i = initialsOf(p); count.set(i, (count.get(i) || 0) + 1); }
+    for (const p of group) {
+      const f = first(p), ln = last(p), ini = initialsOf(p);
+      if (!ini) { out.set(p.player_id, f); continue; }
+      if (count.get(ini) === 1) { out.set(p.player_id, `${f} ${ini}`); continue; }
+      // Same initials: the shortest start of the last name no other same-first-name player shares.
+      const others = group.filter(q => q !== p).map(q => last(q).toLowerCase());
+      let n = 2;
+      while (n < ln.length && others.some(o => o.startsWith(ln.slice(0, n).toLowerCase()))) n++;
+      out.set(p.player_id, n >= ln.length ? `${f} ${ln}` : `${f} ${ln.slice(0, n)}.`);
+    }
   }
   return out;
 }
