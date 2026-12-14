@@ -1,5 +1,6 @@
 // routes/knockout.js — Knockout (single / double elimination): hall admin + public routes.
-// v0.1.4 · buildStamp 2026-12-13
+// v0.1.5 · buildStamp 2026-12-13
+// v0.1.5: player-swap listPlayers also returns group_label (the tier name), shared shape with the other modules.
 // v0.1.4: player swap — router._swap (listEvents / listPlayers / swapPlayer), used by routes/player-swap.js. Replaces a
 //         wrongly entered player in a running or finished event; results and races stay as played. Audit 'player_swapped'.
 // v0.1.3: public short names — when two players share a first name AND last initial (Bob Baker / Bob Bador) the public
@@ -1176,6 +1177,7 @@ const swap = {
     const t = await getTournament(db, eventId, hallId);
     const r = await db.query(
       `SELECT e.player_id, p.first_name, p.last_name, p.home_town, p.hall_rating, e.tier_idx, t.name AS tier_name,
+              COALESCE(t.name, 'Tier ' || (e.tier_idx + 1)) AS group_label,
               e.place, e.place_to
          FROM knockout_entries e
          JOIN player p ON p.player_id = e.player_id

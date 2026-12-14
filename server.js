@@ -980,7 +980,11 @@ app.use(require('./routes/chip'));
 app.use(require('./routes/league-admin'));   // 2026-10-12 — DELETE /hall/leagues/:id (any status, password-confirmed) + delete-preview
 app.use(require('./routes/digitalpool'));     // 2026-10-23 — read-only proxy for DigitalPool.com public tournament data (hall TV board)
 app.use(require('./routes/knockout'));        // 2026-12-03 — Knockout (single / double elimination): hall admin + public bracket page. Needs migrations/2026-11-29_knockout.sql
-app.use(require('./routes/player-swap'));     // 2026-12-13 — Player Swap: replace a wrongly entered player (Knockout first). Needs migrations/2026-12-13_player_swap_audit.sql
+// 2026-12-13 — Player Swap: replace a wrongly entered player in any module. Try League / Round Robin stats functions
+// still live in this file, so they're handed over here (function declarations are hoisted, so they exist already).
+const playerSwap = require('./routes/player-swap');
+playerSwap.setHelpers({ computeTryLeagueMatchDeltas, computeRoundRobinStandings });
+app.use(playerSwap);
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // ROUND ROBIN TOURNAMENT ENDPOINTS
