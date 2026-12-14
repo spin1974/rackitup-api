@@ -1,5 +1,7 @@
 // routes/knockout.js — Knockout (single / double elimination): hall admin + public routes.
-// v0.1.3 · buildStamp 2026-12-12
+// v0.1.4 · buildStamp 2026-12-13
+// v0.1.4: player swap — router._swap (listEvents / listPlayers / swapPlayer), used by routes/player-swap.js. Replaces a
+//         wrongly entered player in a running or finished event; results and races stay as played. Audit 'player_swapped'.
 // v0.1.3: public short names — when two players share a first name AND last initial (Bob Baker / Bob Bador) the public
 //         page shows enough of the last name to tell them apart ("Bob Bak." / "Bob Bad."); everyone else unchanged
 // v0.1.2: public route also sends each match's loser_id, winner_to_slot / loser_to_slot and started_at / finished_at
@@ -1146,6 +1148,133 @@ router.get('/public/knockout-tournaments/:publicId', route(async (req, res) => {
     }))
   });
 }));
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════
+// Player swap — used by routes/player-swap.js (the hall-wide Player Swap page). Added 2026-12-13.
+// Replaces one player with another throughout a running or finished event: the entry row and every match slot, winner
+// and loser. Races, ratings and results stay exactly as played (Chris, 2026-12-13) — only who played changes.
+// On a finished event the lifetime knockout_player_stats contribution moves from the wrong player to the right one.
+// Events still in setup aren't offered: their Players tab already has Remove / Add.
+// ═══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════
+const swap = {
+  label: 'Knockout',
+
+  async listEvents(db, hallId) {
+    const r = await db.query(
+      `SELECT k.tournament_id AS event_id, k.name, k.status, k.created_at, k.started_at, k.finished_at,
+              (SELECT COUNT(*)::int FROM knockout_entries e WHERE e.tournament_id = k.tournament_id) AS player_count
+         FROM knockout_tournaments k
+        WHERE k.poolhall_id = $1 AND k.status IN ('running', 'finished')
+        ORDER BY COALESCE(k.finished_at, k.started_at, k.created_at) DESC
+        LIMIT 200`,
+      [hallId]
+    );
+    return r.rows;
+  },
+
+  async listPlayers(db, hallId, eventId) {
+    const t = await getTournament(db, eventId, hallId);
+    const r = await db.query(
+      `SELECT e.player_id, p.first_name, p.last_name, p.home_town, p.hall_rating, e.tier_idx, t.name AS tier_name,
+              e.place, e.place_to
+         FROM knockout_entries e
+         JOIN player p ON p.player_id = e.player_id
+         JOIN knockout_tiers t ON t.tournament_id = e.tournament_id AND t.tier_idx = e.tier_idx
+        WHERE e.tournament_id = $1
+        ORDER BY e.tier_idx, p.last_name, p.first_name`,
+      [eventId]
+    );
+    const tiers = await db.query(`SELECT COUNT(*)::int AS n FROM knockout_tiers WHERE tournament_id = $1`, [eventId]);
+    return { event: { event_id: t.tournament_id, name: t.name, status: t.status, tier_count: tiers.rows[0].n }, players: r.rows };
+  },
+
+  // Runs inside the caller's transaction (client). Returns a summary for the response and the audit row.
+  async swapPlayer(client, req, eventId, fromId, toId) {
+    if (fromId === toId) throw httpErr(400, 'Pick a different player to swap in');
+    const t = await getTournament(client, eventId, req.hallId, { lock: true });
+    if (t.status === 'setup') throw httpErr(409, 'This knockout is still in setup — use Remove / Add on its Players tab');
+    // Same lock order as the result routes (event, then tiers), so a swap and a result entry never interleave.
+    await client.query(`SELECT tier_idx FROM knockout_tiers WHERE tournament_id = $1 ORDER BY tier_idx FOR UPDATE`, [eventId]);
+
+    const fromR = await client.query(
+      `SELECT e.entry_id, e.tier_idx, e.place, e.place_to, e.sets_won, e.sets_lost, p.first_name, p.last_name
+         FROM knockout_entries e JOIN player p ON p.player_id = e.player_id
+        WHERE e.tournament_id = $1 AND e.player_id = $2`,
+      [eventId, fromId]
+    );
+    if (!fromR.rows.length) throw httpErr(404, 'That player is not in this knockout');
+    const from = fromR.rows[0];
+
+    const toR = await client.query(
+      `SELECT player_id, first_name, last_name FROM player WHERE player_id = $1 AND poolhall_id = $2 AND deleted_at IS NULL`,
+      [toId, req.hallId]
+    );
+    if (!toR.rows.length) throw httpErr(404, 'Replacement player not found');
+    const to = toR.rows[0];
+    const dup = await client.query(`SELECT 1 FROM knockout_entries WHERE tournament_id = $1 AND player_id = $2`, [eventId, toId]);
+    if (dup.rows.length) throw httpErr(409, `${to.first_name} ${to.last_name} is already in this knockout`);
+
+    await client.query(`UPDATE knockout_entries SET player_id = $3 WHERE tournament_id = $1 AND player_id = $2`, [eventId, fromId, toId]);
+    const m = await client.query(
+      `UPDATE knockout_matches SET
+         p1_id     = CASE WHEN p1_id     = $2 THEN $3 ELSE p1_id     END,
+         p2_id     = CASE WHEN p2_id     = $2 THEN $3 ELSE p2_id     END,
+         winner_id = CASE WHEN winner_id = $2 THEN $3 ELSE winner_id END,
+         loser_id  = CASE WHEN loser_id  = $2 THEN $3 ELSE loser_id  END,
+         updated_at = NOW()
+       WHERE tournament_id = $1 AND $2 IN (p1_id, p2_id, winner_id, loser_id)`,
+      [eventId, fromId, toId]
+    );
+
+    let statsMoved = false;
+    if (t.status === 'finished' && from.place != null) {
+      const title = from.place === 1 ? 1 : 0;
+      // Take this event back off the wrong player. best_place is re-read from his remaining finished events
+      // (his entry for this one has already moved, so it isn't counted).
+      await client.query(
+        `UPDATE knockout_player_stats SET
+           events_played = GREATEST(events_played - 1, 0),
+           titles        = GREATEST(titles - $3, 0),
+           sets_won      = GREATEST(sets_won - $4, 0),
+           sets_lost     = GREATEST(sets_lost - $5, 0),
+           best_place    = (SELECT MIN(e.place) FROM knockout_entries e
+                              JOIN knockout_tournaments k ON k.tournament_id = e.tournament_id
+                             WHERE e.player_id = $1 AND k.poolhall_id = $2 AND k.status = 'finished'),
+           updated_at    = NOW()
+         WHERE player_id = $1 AND poolhall_id = $2`,
+        [fromId, req.hallId, title, from.sets_won || 0, from.sets_lost || 0]
+      );
+      await client.query(`DELETE FROM knockout_player_stats WHERE player_id = $1 AND poolhall_id = $2 AND events_played = 0`, [fromId, req.hallId]);
+      // …and add it to the right one, the same way Finish does.
+      await client.query(
+        `INSERT INTO knockout_player_stats (player_id, poolhall_id, events_played, titles, best_place, sets_won, sets_lost, updated_at)
+         VALUES ($1, $2, 1, $3, $4, $5, $6, NOW())
+         ON CONFLICT (player_id, poolhall_id) DO UPDATE SET
+           events_played = knockout_player_stats.events_played + 1,
+           titles        = knockout_player_stats.titles + EXCLUDED.titles,
+           best_place    = LEAST(knockout_player_stats.best_place, EXCLUDED.best_place),
+           sets_won      = knockout_player_stats.sets_won + EXCLUDED.sets_won,
+           sets_lost     = knockout_player_stats.sets_lost + EXCLUDED.sets_lost,
+           updated_at    = NOW()`,
+        [toId, req.hallId, title, from.place, from.sets_won || 0, from.sets_lost || 0]
+      );
+      statsMoved = true;
+    }
+
+    const summary = {
+      event_id: eventId, event_name: t.name, event_status: t.status, tier_idx: from.tier_idx,
+      from: { player_id: fromId, name: `${from.first_name} ${from.last_name}` },
+      to:   { player_id: toId,   name: `${to.first_name} ${to.last_name}` },
+      matches_updated: m.rowCount, stats_moved: statsMoved
+    };
+    await logEventAudit(client, {
+      poolhallId: req.hallId, eventType: EVENT_TYPE, eventId, action: 'player_swapped', req, snapshot: t, detail: summary
+    });
+    return summary;
+  }
+};
+
+router._swap = swap;
 
 // Exported for tests only.
 router._internal = { normalizeConfig, mergeConfig, stateFromRows, payoutFor, shortNames, stableStringify };
