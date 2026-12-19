@@ -818,37 +818,43 @@ app.get('/hall/stats', requireAuth, requireHallAuth, async (req, res) => {
 });
 
 // ── GET /hall/players ─────────────────────────────────────────────────────────
-// Returns players with lifetime try-league stats joined from tryleague_player_stats.
-// tl_wins, tl_losses, tl_sessions are 0 when no stats row exists yet.
+// Returns players with lifetime Try League / Round Robin / Chip stats (0 when none).
+// 2026-12-19: counted LIVE from the hall's finished events (liveTryLeagueLifetime /
+// liveRoundRobinLifetime / chip's liveChipLifetime) instead of the cached
+// *_player_stats tables, which drifted from Standings — see liveTryLeagueLifetime.
+const chipRoutes = require('./routes/chip');
 app.get('/hall/players', requireAuth, requireHallAuth, async (req, res) => {
   try {
     const result = await pool.query(
       `SELECT p.player_id, p.first_name, p.last_name, p.home_town, p.cell_number,
               p.email_address, p.fargo_id, p.fargo_rating, p.hall_rating, p.tier,
-              p.created_at, p.updated_at,
-              COALESCE(s.total_wins,     0) AS tl_wins,
-              COALESCE(s.total_losses,   0) AS tl_losses,
-              COALESCE(s.sessions_played,0) AS tl_sessions,
-              COALESCE(rr.wins,        0) AS rr_wins,
-              COALESCE(rr.losses,      0) AS rr_losses,
-              COALESCE(rr.tournaments, 0) AS rr_tournaments,
-              -- Chip lifetime stats (2026-10-09). Like the TL/RR figures above these come from the per-player stats
-              -- tables, which are only written when an event is properly FINISHED -- cancelled/deleted events never count.
-              COALESCE(cs.total_wins,         0) AS chip_wins,
-              COALESCE(cs.total_losses,       0) AS chip_losses,
-              COALESCE(cs.tournaments_played, 0) AS chip_tournaments
+              p.created_at, p.updated_at
        FROM player p
-       LEFT JOIN tryleague_player_stats s
-         ON s.player_id = p.player_id AND s.poolhall_id = p.poolhall_id
-       LEFT JOIN roundrobin_player_stats rr
-         ON rr.player_id = p.player_id AND rr.poolhall_id = p.poolhall_id
-       LEFT JOIN chip_player_stats cs
-         ON cs.player_id = p.player_id AND cs.poolhall_id = p.poolhall_id
        WHERE p.poolhall_id = $1 AND p.deleted_at IS NULL
        ORDER BY p.last_name ASC, p.first_name ASC`,
       [req.hallId]
     );
-    res.json({ players: result.rows });
+    const [tl, rr, chip] = await Promise.all([
+      liveTryLeagueLifetime(pool, req.hallId),
+      liveRoundRobinLifetime(pool, req.hallId),
+      chipRoutes.liveChipLifetime(pool, req.hallId)
+    ]);
+    const players = result.rows.map(p => {
+      const t = tl.get(p.player_id), r = rr.get(p.player_id), c = chip.get(p.player_id);
+      return {
+        ...p,
+        tl_wins:          t ? t.wins : 0,
+        tl_losses:        t ? t.losses : 0,
+        tl_sessions:      t ? t.sessions_played : 0,
+        rr_wins:          r ? r.wins : 0,
+        rr_losses:        r ? r.losses : 0,
+        rr_tournaments:   r ? r.tournaments : 0,
+        chip_wins:        c ? c.wins : 0,
+        chip_losses:      c ? c.losses : 0,
+        chip_tournaments: c ? c.tournaments_played : 0
+      };
+    });
+    res.json({ players });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -4755,6 +4761,115 @@ function computeTryLeagueMatchDeltas(matchRows) {
   return statsMap;
 }
 
+// ── Live lifetime stats (2026-12-19) ─────────────────────────────────────────
+// Lifetime Try League / Round Robin totals counted LIVE from the hall's FINISHED
+// events, for GET /hall/players and the public tl-player-stats / rr-player-stats
+// pages. Those used to read the cached tryleague_player_stats /
+// roundrobin_player_stats tables, which drifted from Standings (which already
+// counts live): deleting a finished event never took its stats back off, and RR
+// tournaments finished before the 2026-09-13 make-up-loss fix were cached without
+// those losses. The cache tables are still WRITTEN (Finish, Player Swap) but no
+// longer read. Same rules as Finish: only finished events; a session/tournament
+// counts once for every player on its roster (or in its scored matches).
+// Each returns Map<player_id, totals>.
+async function liveTryLeagueLifetime(db, hallId) {
+  const out = new Map();
+  const sRes = await db.query(
+    `SELECT session_id, COALESCE(finished_at, started_at, created_at) AS played_at
+       FROM tryleague_sessions WHERE poolhall_id = $1 AND status = 'finished'`,
+    [hallId]
+  );
+  if (sRes.rows.length === 0) return out;
+  const ids = sRes.rows.map(r => r.session_id);
+  const playedAt = new Map(sRes.rows.map(r => [r.session_id, r.played_at]));
+  const mRes = await db.query(
+    `SELECT session_id, p1_id, p2_id, winner_id, is_rotate, score1, score2
+       FROM tryleague_matches
+      WHERE session_id = ANY($1::int[]) AND status = 'done' AND winner_id IS NOT NULL AND score1 IS NOT NULL`,
+    [ids]
+  );
+  const rRes = await db.query(
+    `SELECT session_id, player_id FROM tryleague_session_players WHERE session_id = ANY($1::int[])`,
+    [ids]
+  );
+  const ensure = (id) => {
+    if (!out.has(id)) out.set(id, { sessions_played: 0, wins: 0, losses: 0, points: 0, last_played_at: null });
+    return out.get(id);
+  };
+  const matchesBySession = new Map();
+  for (const m of mRes.rows) {
+    if (!matchesBySession.has(m.session_id)) matchesBySession.set(m.session_id, []);
+    matchesBySession.get(m.session_id).push(m);
+  }
+  const rosterBySession = new Map();
+  for (const r of rRes.rows) {
+    if (!rosterBySession.has(r.session_id)) rosterBySession.set(r.session_id, new Set());
+    rosterBySession.get(r.session_id).add(r.player_id);
+  }
+  for (const sessionId of ids) {
+    const deltas = computeTryLeagueMatchDeltas(matchesBySession.get(sessionId) || []);
+    const inSession = new Set(rosterBySession.get(sessionId) || []);
+    for (const [playerId, d] of deltas.entries()) {
+      const a = ensure(playerId);
+      a.wins += d.wins; a.losses += d.losses; a.points += d.points;
+      inSession.add(playerId);
+    }
+    const at = playedAt.get(sessionId);
+    for (const playerId of inSession) {
+      const a = ensure(playerId);
+      a.sessions_played += 1;
+      if (at && (!a.last_played_at || at > a.last_played_at)) a.last_played_at = at;
+    }
+  }
+  return out;
+}
+
+async function liveRoundRobinLifetime(db, hallId) {
+  const out = new Map();
+  const tRes = await db.query(
+    `SELECT tournament_id, config, updated_at FROM roundrobin_tournaments WHERE poolhall_id = $1 AND status = 'finished'`,
+    [hallId]
+  );
+  if (tRes.rows.length === 0) return out;
+  const ids = tRes.rows.map(r => r.tournament_id);
+  const pRes = await db.query(
+    `SELECT rtp.tournament_id, rtp.player_id, rtp.group_idx, rtp.seed_rating, p.first_name, p.last_name, p.hall_rating
+       FROM roundrobin_tournament_players rtp
+       JOIN player p ON p.player_id = rtp.player_id
+      WHERE rtp.tournament_id = ANY($1::int[])`,
+    [ids]
+  );
+  const mRes = await db.query(
+    `SELECT tournament_id, match_id, group_idx, round_num, match_num, p1_id, p2_id,
+            score1, score2, winner_id, is_bye, is_makeup, status
+       FROM roundrobin_matches
+      WHERE tournament_id = ANY($1::int[])
+      ORDER BY tournament_id, group_idx, round_num, match_id`,
+    [ids]
+  );
+  const playersByT = new Map(), matchesByT = new Map();
+  for (const r of pRes.rows) { if (!playersByT.has(r.tournament_id)) playersByT.set(r.tournament_id, []); playersByT.get(r.tournament_id).push(r); }
+  for (const r of mRes.rows) { if (!matchesByT.has(r.tournament_id)) matchesByT.set(r.tournament_id, []); matchesByT.get(r.tournament_id).push(r); }
+  for (const t of tRes.rows) {
+    // Same function, run once per tournament, exactly as Finish and Standings do.
+    const { groups } = computeRoundRobinStandings(t.config || {}, playersByT.get(t.tournament_id) || [], matchesByT.get(t.tournament_id) || []);
+    const seen = new Set();
+    for (const g of groups) {
+      for (const p of g.players) {
+        if (!out.has(p.player_id)) {
+          out.set(p.player_id, { tournaments: 0, wins: 0, losses: 0, byes: 0, ball_points: 0, handicap_points: 0, games_scored: 0, last_played_at: null });
+        }
+        const a = out.get(p.player_id);
+        if (!seen.has(p.player_id)) { a.tournaments += 1; seen.add(p.player_id); }
+        a.wins += p.wins; a.losses += p.losses; a.byes += p.byes;
+        a.ball_points += p.ball_points; a.handicap_points += p.handicap_bonus; a.games_scored += p.games_scored;
+        if (t.updated_at && (!a.last_played_at || t.updated_at > a.last_played_at)) a.last_played_at = t.updated_at;
+      }
+    }
+  }
+  return out;
+}
+
 // ── GET /hall/tryleague-tag-standings ─────────────────────────────────────────
 // Try League tag system Phase 5 (see context_tags_tl.md) — live-query cross-session
 // standings, optionally filtered by tag and/or bounded by date range. Tags are
@@ -5044,32 +5159,32 @@ app.get('/public/poolhalls/:publicId/tl-player-stats', async (req, res) => {
 
     const { poolhall_id, poolhall_name } = hallResult.rows[0];
 
-    const result = await pool.query(
-      `SELECT
-         p.player_id,
-         p.first_name,
-         p.last_name,
-         p.tier,
-         p.fargo_rating,
-         p.hall_rating,
-         COALESCE(s.sessions_played, 0) AS sessions_played,
-         COALESCE(s.total_wins,      0) AS total_wins,
-         COALESCE(s.total_losses,    0) AS total_losses,
-         COALESCE(s.total_points,    0) AS total_points,
-         s.last_played_at
-       FROM player p
-       LEFT JOIN tryleague_player_stats s
-         ON s.player_id = p.player_id AND s.poolhall_id = $1
-       WHERE p.poolhall_id = $1
-         AND p.deleted_at IS NULL
-         AND (s.sessions_played > 0 OR s.player_id IS NOT NULL)
-       ORDER BY s.total_wins DESC NULLS LAST, p.last_name, p.first_name`,
-      [poolhall_id]
-    );
+    // 2026-12-19: counted live from finished sessions (liveTryLeagueLifetime), not the cached
+    // tryleague_player_stats table, so this page agrees with Standings.
+    const live = await liveTryLeagueLifetime(pool, poolhall_id);
+    const pRes = live.size ? await pool.query(
+      `SELECT player_id, first_name, last_name, tier, fargo_rating, hall_rating
+         FROM player
+        WHERE poolhall_id = $1 AND deleted_at IS NULL AND player_id = ANY($2::int[])`,
+      [poolhall_id, [...live.keys()]]
+    ) : { rows: [] };
+    const players = pRes.rows.map(p => {
+      const a = live.get(p.player_id);
+      return {
+        ...p,
+        sessions_played: a.sessions_played,
+        total_wins: a.wins,
+        total_losses: a.losses,
+        total_points: a.points,
+        last_played_at: a.last_played_at
+      };
+    }).sort((x, y) => (y.total_wins - x.total_wins)
+                      || String(x.last_name).localeCompare(String(y.last_name))
+                      || String(x.first_name).localeCompare(String(y.first_name)));
 
     res.json({
       poolhall_name,
-      players: result.rows
+      players
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -5126,34 +5241,45 @@ app.get('/public/poolhalls/:publicId/rr-player-stats', async (req, res) => {
            ) x
           GROUP BY x.player_id
        )
-       SELECT
-         p.player_id,
-         p.first_name,
-         p.last_name,
-         p.hall_rating,
-         p.fargo_rating,
-         COALESCE(s.tournaments, 0)  AS tournaments_played,
-         COALESCE(s.wins,        0)  AS total_wins,
-         COALESCE(s.losses,      0)  AS total_losses,
-         COALESCE(s.ball_points, 0)  AS total_ball_points,
-         ROUND((COALESCE(s.wins,0) + COALESCE(s.handicap_points,0))::numeric, 2) AS total_points,
-         COALESCE(g.games_scored, 0) AS games_scored,
-         CASE WHEN g.games_scored > 0 THEN ROUND(g.balls_scored / g.games_scored, 2) END AS avg_balls,
-         s.last_played_at
-       FROM player p
-       LEFT JOIN roundrobin_player_stats s
-         ON s.player_id = p.player_id AND s.poolhall_id = $1
-       LEFT JOIN g ON g.player_id = p.player_id
-       WHERE p.poolhall_id = $1
-         AND p.deleted_at IS NULL
-         AND s.player_id IS NOT NULL
-       ORDER BY total_points DESC NULLS LAST, p.last_name, p.first_name`,
+       SELECT g.player_id, g.games_scored,
+              CASE WHEN g.games_scored > 0 THEN ROUND(g.balls_scored / g.games_scored, 2) END AS avg_balls
+         FROM g`,
       [poolhall_id]
     );
+    const games = new Map(result.rows.map(r => [r.player_id, r]));
+
+    // 2026-12-19: everything else is counted live from finished tournaments
+    // (liveRoundRobinLifetime: computeRoundRobinStandings once per tournament, the
+    // same as Finish and Standings), not the cached roundrobin_player_stats table.
+    const live = await liveRoundRobinLifetime(pool, poolhall_id);
+    const pRes = live.size ? await pool.query(
+      `SELECT player_id, first_name, last_name, hall_rating, fargo_rating
+         FROM player
+        WHERE poolhall_id = $1 AND deleted_at IS NULL AND player_id = ANY($2::int[])`,
+      [poolhall_id, [...live.keys()]]
+    ) : { rows: [] };
+    const players = pRes.rows.map(p => {
+      const a = live.get(p.player_id);
+      const g = games.get(p.player_id);
+      const total = Math.round((a.wins + a.handicap_points) * 100) / 100;
+      return {
+        ...p,
+        tournaments_played: a.tournaments,
+        total_wins: a.wins,
+        total_losses: a.losses,
+        total_ball_points: a.ball_points,
+        total_points: total.toFixed(2),   // string, as Postgres ROUND(numeric, 2) returned before
+        games_scored: g ? g.games_scored : 0,
+        avg_balls: g ? g.avg_balls : null,
+        last_played_at: a.last_played_at
+      };
+    }).sort((x, y) => (Number(y.total_points) - Number(x.total_points))
+                      || String(x.last_name).localeCompare(String(y.last_name))
+                      || String(x.first_name).localeCompare(String(y.first_name)));
 
     res.json({
       poolhall_name,
-      players: result.rows
+      players
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -5198,8 +5324,8 @@ app.get('/public/poolhalls/:publicId/event-tags', async (req, res) => {
 // `tags` badge list). Kept as its own route rather than reusing the
 // hall-admin one directly so that route's auth model stays untouched.
 // tag_ids is REQUIRED here (unlike the hall-admin version) — the public page
-// already has the unfiltered lifetime view from rr-player-stats above (reads
-// the cached roundrobin_player_stats table, cheaper), so this route only
+// already has the unfiltered lifetime view from rr-player-stats above (counted
+// live since 2026-12-19, see liveRoundRobinLifetime), so this route only
 // runs for an actual tag selection. Placement/shared_placement aren't
 // computed here — the public page ranks by row order (1., 2., 3.…) via its
 // own sort, same as it does today for the unfiltered view.

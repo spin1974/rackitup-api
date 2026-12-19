@@ -825,14 +825,36 @@ router.get('/public/chip-tournaments/:publicId', async (req, res) => {
   }
 });
 
+// ── liveChipLifetime (2026-12-19) ─────────────────────────────────────────────
+// Lifetime chip totals counted LIVE from the hall's FINISHED tournaments, the same players the finish transition
+// counts (status champion/eliminated) and the same rows /hall/chip-tag-standings sums. Replaces reads of the cached
+// chip_player_stats table (still written at Finish, no longer read), which had drifted from Standings -- e.g. a
+// result changed after Finish never reached the cache. Used by the public route below and by GET /hall/players
+// (server.js, via router.liveChipLifetime). Returns Map<player_id, {tournaments_played, titles, wins, losses,
+// last_played_at}>.
+async function liveChipLifetime(db, hallId) {
+  const r = await db.query(
+    `SELECT ctp.player_id,
+            COUNT(*)::int AS tournaments_played,
+            COUNT(*) FILTER (WHERE ctp.finish_position = 1)::int AS titles,
+            COALESCE(SUM(ctp.wins), 0)::int   AS wins,
+            COALESCE(SUM(ctp.losses), 0)::int AS losses,
+            MAX(COALESCE(ct.finished_at, ct.started_at, ct.created_at)) AS last_played_at
+       FROM chip_tournament_players ctp
+       JOIN chip_tournaments ct ON ct.tournament_id = ctp.tournament_id
+      WHERE ct.poolhall_id = $1 AND ct.status = 'finished' AND ctp.status IN ('champion', 'eliminated')
+      GROUP BY ctp.player_id`,
+    [hallId]
+  );
+  return new Map(r.rows.map(x => [x.player_id, x]));
+}
+router.liveChipLifetime = liveChipLifetime;
+
 // ── GET /public/poolhalls/:publicId/chip-player-stats ─────────────────────────
 // Lifetime Chip Tournament stats (reports/chip-players.html), added 2026-10-06.
-// No auth; same shape as rr-player-stats / tl-player-stats. Source is
-// chip_player_stats (one lifetime row per player, written by the finish
-// transition), plus a 'titles' count (finished tournaments won — finish_position
-// 1, split winners each count) computed live. Earnings are NOT exposed publicly.
-// No tag filtering yet: chip has no event tags, and chip_player_stats cannot be
-// tag-filtered anyway (see context_chip_tournament.md section C.3).
+// No auth; same shape as rr-player-stats / tl-player-stats. Earnings are NOT exposed publicly.
+// 2026-12-19: counted live (liveChipLifetime above) instead of from chip_player_stats, so it agrees with
+// Standings. 'titles' now counts the same players as Standings (champion/eliminated rows with finish_position 1).
 router.get('/public/poolhalls/:publicId/chip-player-stats', async (req, res) => {
   const { publicId } = req.params;
   try {
@@ -843,32 +865,30 @@ router.get('/public/poolhalls/:publicId/chip-player-stats', async (req, res) => 
     if (hallResult.rows.length === 0) return res.status(404).json({ error: 'Hall not found' });
     const { poolhall_id, poolhall_name } = hallResult.rows[0];
 
-    const result = await pool.query(
-      `SELECT
-         p.player_id,
-         p.first_name,
-         p.last_name,
-         COALESCE(s.tournaments_played, 0) AS tournaments_played,
-         COALESCE(s.total_wins,   0)       AS total_wins,
-         COALESCE(s.total_losses, 0)       AS total_losses,
-         (SELECT COUNT(*)::int
-            FROM chip_tournament_players ctp
-            JOIN chip_tournaments ct ON ct.tournament_id = ctp.tournament_id
-           WHERE ctp.player_id = p.player_id
-             AND ct.poolhall_id = $1
-             AND ct.status = 'finished'
-             AND ctp.finish_position = 1) AS titles,
-         s.last_played_at
-       FROM player p
-       JOIN chip_player_stats s
-         ON s.player_id = p.player_id AND s.poolhall_id = $1
-       WHERE p.poolhall_id = $1
-         AND p.deleted_at IS NULL
-       ORDER BY s.total_wins DESC, p.last_name, p.first_name`,
-      [poolhall_id]
-    );
+    const live = await liveChipLifetime(pool, poolhall_id);
+    const pRes = live.size ? await pool.query(
+      `SELECT player_id, first_name, last_name
+         FROM player
+        WHERE poolhall_id = $1 AND deleted_at IS NULL AND player_id = ANY($2::int[])`,
+      [poolhall_id, [...live.keys()]]
+    ) : { rows: [] };
+    const players = pRes.rows.map(p => {
+      const a = live.get(p.player_id);
+      return {
+        player_id: p.player_id,
+        first_name: p.first_name,
+        last_name: p.last_name,
+        tournaments_played: a.tournaments_played,
+        total_wins: a.wins,
+        total_losses: a.losses,
+        titles: a.titles,
+        last_played_at: a.last_played_at
+      };
+    }).sort((x, y) => (y.total_wins - x.total_wins)
+                      || String(x.last_name).localeCompare(String(y.last_name))
+                      || String(x.first_name).localeCompare(String(y.first_name)));
 
-    res.json({ poolhall_name, players: result.rows });
+    res.json({ poolhall_name, players });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
