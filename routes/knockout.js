@@ -1,5 +1,8 @@
 // routes/knockout.js — Knockout (single / double elimination): hall admin + public routes.
-// v0.1.5 · buildStamp 2026-12-13
+// v0.1.6 · buildStamp 2026-12-19
+// v0.1.6: bracket engine v0.3.0 (standard bracket — byes in round 1 only, standard B side). fullEvent sends each tier's
+//         round-1 layout by draw position (tiers[].round1 = [[posA, posB|null], …], null = bye) so the pages' draw
+//         preview shows the same matches the bracket will have. Additive only.
 // v0.1.5: player-swap listPlayers also returns group_label (the tier name), shared shape with the other modules.
 // v0.1.4: player swap — router._swap (listEvents / listPlayers / swapPlayer), used by routes/player-swap.js. Replaces a
 //         wrongly entered player in a running or finished event; results and races stay as played. Audit 'player_swapped'.
@@ -368,6 +371,16 @@ async function fullEvent(db, tournamentId, hallId) {
       player_count: entries.filter(e => e.tier_idx === t.tier_idx).length,
       bracket_started: bracketStarted(rows)
     };
+  }).map(t => {
+    // Round-1 layout by draw position, for the draw preview. A tier with a bracket reads it from its own W1 matches (so a
+    // bracket built by an older engine still previews right); a tier in setup gets the layout the engine will build.
+    const pos = new Map(entries.filter(e => e.tier_idx === t.tier_idx).map(e => [e.player_id, e.draw_position]));
+    const w1 = matches.filter(m => m.tier_idx === t.tier_idx && m.bracket === 'W' && m.round === 1)
+                      .sort((a, b) => a.position - b.position);
+    const round1 = w1.length
+      ? w1.map(m => [m.p1_id != null ? pos.get(m.p1_id) ?? null : null, m.p2_id != null ? pos.get(m.p2_id) ?? null : null])
+      : (t.player_count >= 2 ? K.firstRoundPairs(t.player_count) : []);
+    return { ...t, round1 };
   });
 
   // Table pool is hall-wide: the event config's tables, minus any on a match in play.

@@ -1,5 +1,6 @@
 // test/knockout-bracket.test.js — run with:  node --test test/knockout-bracket.test.js   (Node 22: `node --test test/` fails — it reads test/ as a file name)
 // Plays every field size from 2 to 128, in every format, with random results, and checks the rules.
+// 2026-12-19: engine v0.3.0 (standard bracket) — the 'byes only when odd' test became the standard-layout and places tests.
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -95,39 +96,85 @@ for (const f of formats) {
   });
 }
 
-test('byes only when a round has an odd number of players — at most one per round (v0.2.0)', () => {
+test('standard layout: padded to a power of 2, every bye in round 1, spread out, never bye v bye (v0.3.0)', () => {
   for (const f of formats) {
     for (let n = 2; n <= 256; n++) {
       const s = K.buildBracket({ entrants: ids(n), ...f });
-      const rounds = new Map();
-      for (const m of Object.values(s.matches)) {
-        if (m.bracket !== 'W' && m.bracket !== 'L') continue;
-        const key = m.bracket + m.round;
-        if (!rounds.has(key)) rounds.set(key, []);
-        rounds.get(key).push(m);
+      const size = K.nextPow2(n), k = Math.log2(size);
+      const W = r => Object.values(s.matches).filter(m => m.bracket === 'W' && m.round === r);
+      assert.equal(s.rounds, k, `n=${n}: rounds`);
+      for (let r = 1; r <= k; r++) assert.equal(W(r).length, size >> r, `n=${n}: W${r} matches`);
+      const w1 = W(1);
+      assert.equal(w1.filter(m => m.slots[1].bye).length, size - n, `n=${n}: round-1 byes`);
+      assert.ok(w1.every(m => !m.slots[0].bye), `n=${n}: a bye in slot 1 only — never bye v bye`);
+      for (let r = 2; r <= k; r++) assert.ok(W(r).every(m => m.slots.every(sl => !sl.bye)), `n=${n}: bye after round 1`);
+      // Every player is in round 1 exactly once.
+      const seen = w1.flatMap(m => m.slots.map(sl => sl.player_id)).filter(x => x != null);
+      assert.deepEqual(seen.sort(), ids(n).slice().sort(), `n=${n}: round-1 players`);
+      // Spread: each half of the bracket has the same number of byes, give or take one.
+      if (k >= 2) {
+        const half = w1.length / 2;
+        const top = w1.slice(0, half).filter(m => m.slots[1].bye).length;
+        const bottom = w1.slice(half).filter(m => m.slots[1].bye).length;
+        assert.ok(Math.abs(top - bottom) <= 1, `n=${n}: byes ${top} top / ${bottom} bottom`);
       }
-      for (const [key, list] of rounds) {
-        const byes = list.filter(m => m.slots.some(sl => sl.bye));
-        assert.ok(byes.length <= 1, `n=${n} ${key}: ${byes.length} byes`);
-        const players = list.length * 2 - byes.length;
-        assert.equal(byes.length, players % 2, `n=${n} ${key}: ${players} players, ${byes.length} byes`);
-      }
-      const w1 = rounds.get('W1');
-      assert.equal(w1.length, Math.ceil(n / 2), `n=${n}: round 1 matches`);
-      assert.equal(w1.filter(m => m.is_bye).length, n % 2, `n=${n}: round 1 byes`);
-      // The winners-side bye never goes to the player who just had one.
-      const wByes = Object.values(s.matches).filter(m => m.bracket === 'W' && m.slots[1].bye);
-      for (const b of wByes) {
-        const next = wByes.find(x => x.round === b.round + 1);
-        if (next) assert.notEqual(next.slots[0].from && next.slots[0].from.code, b.code, `n=${n}: ${b.code} bye twice running`);
+      if (f.format === 'double') {
+        const L = Object.values(s.matches).filter(m => m.bracket === 'L');
+        const lRounds = Math.max(0, ...L.map(m => m.round));
+        assert.equal(lRounds, k === 1 ? 0 : 2 * (k - 1), `n=${n}: one-loss rounds`);
       }
     }
   }
-  // Chris's example: 10 players → 5 round-1 matches, no byes.
-  const ten = K.buildBracket({ entrants: ids(10), format: 'double' });
+  // firstRoundPairs matches the built bracket, draw position by draw position.
+  for (let n = 2; n <= 64; n++) {
+    const s = K.buildBracket({ entrants: ids(n), format: 'single' });
+    K.firstRoundPairs(n).forEach(([a, b], i) => {
+      const m = s.matches[`W1-${i + 1}`];
+      assert.equal(m.slots[0].player_id, ids(n)[a - 1]);
+      assert.equal(b == null ? null : m.slots[1].player_id, b == null ? null : ids(n)[b - 1]);
+    });
+  }
+  // Chris's example: 10 players → a 16-spot bracket, 2 real round-1 matches, 6 byes.
+  const ten = K.buildBracket({ entrants: ids(10), format: 'single' });
   const w1 = Object.values(ten.matches).filter(m => m.bracket === 'W' && m.round === 1);
-  assert.equal(w1.length, 5);
-  assert.ok(w1.every(m => !m.is_bye && m.status === 'ready'));
+  assert.equal(w1.length, 8);
+  assert.equal(w1.filter(m => m.is_bye).length, 6);
+  assert.equal(w1.filter(m => m.status === 'ready').length, 2);
+});
+
+test('standard places: single 1, 2, 3–4, 5–8, 9–16 …; double 1, 2, 3, 4, 5–6, 7–8, 9–12 …', () => {
+  const groups = places => {
+    const out = [];
+    for (const p of places) {
+      const key = p.place === p.place_to ? `${p.place}` : `${p.place}-${p.place_to}`;
+      if (!out.includes(key)) out.push(key);
+    }
+    return out;
+  };
+  const cases = [
+    [{ format: 'single' }, 16, ['1', '2', '3-4', '5-8', '9-16']],
+    [{ format: 'single' }, 10, ['1', '2', '3-4', '5-8', '9-10']],
+    [{ format: 'single', thirdPlace: true }, 10, ['1', '2', '3', '4', '5-8', '9-10']],
+    [{ format: 'single' }, 12, ['1', '2', '3-4', '5-8', '9-12']],
+    [{ format: 'double', trueDouble: true }, 16, ['1', '2', '3', '4', '5-6', '7-8', '9-12', '13-16']],
+    [{ format: 'double', trueDouble: true }, 8, ['1', '2', '3', '4', '5-6', '7-8']]
+  ];
+  for (const [f, n, want] of cases) {
+    for (let t = 0; t < 5; t++) {
+      const rnd = rngFrom(n * 101 + t);
+      const s = K.buildBracket({ entrants: K.randomDrawOrder(ids(n), x => Math.floor(rnd() * x)), ...f });
+      playOut(s, rnd);
+      assert.deepEqual(groups(K.finishingPlaces(s)), want, `${JSON.stringify(f)} n=${n}`);
+    }
+  }
+  // Double with byes: groups are counted from real players, so no gaps (10 players → last place 10).
+  for (let t = 0; t < 10; t++) {
+    const rnd = rngFrom(777 + t);
+    const s = K.buildBracket({ entrants: K.randomDrawOrder(ids(10), x => Math.floor(rnd() * x)), format: 'double' });
+    playOut(s, rnd);
+    const g = groups(K.finishingPlaces(s));
+    assert.deepEqual(g.slice(0, 4), ['1', '2', '3', '4'], `double n=10: ${g}`);
+  }
 });
 
 test('double: simulated nights have no immediate rematches on the one-loss side', () => {
