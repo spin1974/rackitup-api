@@ -305,6 +305,8 @@ app.get('/admin/version', requireAuth, requireSiteAdmin, async (req, res) => {
   });
 });
 
+// tournaments_finished / tournaments_active cover Chip, Try League, Round Robin and Knockout, every hall (2026-12-26;
+// was Chip only). League Format is left out: a season isn't a tournament. A new module must be added to both sums.
 app.get('/admin/stats', requireAuth, requireSiteAdmin, async (req, res) => {
   try {
     const result = await pool.query(`
@@ -312,8 +314,14 @@ app.get('/admin/stats', requireAuth, requireSiteAdmin, async (req, res) => {
         (SELECT COUNT(*) FROM users WHERE deleted_at IS NULL) AS user_count,
         (SELECT COUNT(*) FROM poolhall WHERE poolhall_id > 1) AS poolhall_count,
         (SELECT COUNT(*) FROM player WHERE deleted_at IS NULL) AS player_count,
-        (SELECT COUNT(*) FROM chip_tournaments WHERE status = 'finished') AS tournaments_finished,
-        (SELECT COUNT(*) FROM chip_tournaments WHERE status IN ('setup', 'running')) AS tournaments_active
+        ((SELECT COUNT(*) FROM chip_tournaments WHERE status = 'finished')
+         + (SELECT COUNT(*) FROM tryleague_sessions WHERE status = 'finished')
+         + (SELECT COUNT(*) FROM roundrobin_tournaments WHERE status = 'finished')
+         + (SELECT COUNT(*) FROM knockout_tournaments WHERE status = 'finished')) AS tournaments_finished,
+        ((SELECT COUNT(*) FROM chip_tournaments WHERE status IN ('setup', 'running'))
+         + (SELECT COUNT(*) FROM tryleague_sessions WHERE status IN ('setup', 'running'))
+         + (SELECT COUNT(*) FROM roundrobin_tournaments WHERE status IN ('setup', 'running'))
+         + (SELECT COUNT(*) FROM knockout_tournaments WHERE status IN ('setup', 'running'))) AS tournaments_active
     `);
     res.json(result.rows[0]);
   } catch (err) {
