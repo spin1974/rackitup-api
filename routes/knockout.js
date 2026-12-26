@@ -1,5 +1,8 @@
 // routes/knockout.js — Knockout (single / double elimination): hall admin + public routes.
-// v0.1.6 · buildStamp 2026-12-19
+// v0.1.7 · buildStamp 2026-12-26
+// v0.1.7: lifetime stats counted live — GET /hall/knockout-tag-standings (unified Standings) and
+//         router.liveKnockoutLifetime (GET /hall/players); site-admin orphan cleanup — GET /admin/db/knockout-orphans,
+//         DELETE /admin/db/knockout-tournaments/:id. Additive only, no migration.
 // v0.1.6: bracket engine v0.3.0 (standard bracket — byes in round 1 only, standard B side). fullEvent sends each tier's
 //         round-1 layout by draw position (tiers[].round1 = [[posA, posB|null], …], null = bye) so the pages' draw
 //         preview shows the same matches the bracket will have. Additive only.
@@ -43,7 +46,7 @@ const express = require('express');
 const router  = express.Router();
 
 const pool = require('../db');
-const { requireAuth, requireHallAuth, requireHallAdmin } = require('../middleware/auth');
+const { requireAuth, requireSiteAdmin, requireHallAuth, requireHallAdmin } = require('../middleware/auth');
 const { logEventAudit } = require('../lib/audit');
 const K = require('../lib/knockout-bracket');
 
@@ -1083,6 +1086,146 @@ router.post('/hall/knockout-tournaments/:id/finish', requireAuth, requireHallAdm
     return out;
   });
   res.json({ finished: summary, ...(await fullEvent(pool, id, req.hallId)) });
+}));
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════
+// Lifetime stats — counted LIVE from finished events (2026-12-26), like the other modules since 2026-12-19. Finish and
+// Player Swap still write knockout_player_stats, but nothing reads it: it is never decremented when a finished event is
+// deleted, and it can't be tag-filtered. A finished event's entries (place set by Finish) are the source.
+// ═══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════
+
+// For GET /hall/players (server.js, via router.liveKnockoutLifetime).
+// Returns Map<player_id, {events_played, titles, best_place, sets_won, sets_lost}>.
+async function liveKnockoutLifetime(db, hallId) {
+  const r = await db.query(
+    `SELECT e.player_id,
+            COUNT(*)::int AS events_played,
+            COUNT(*) FILTER (WHERE e.place = 1)::int AS titles,
+            MIN(e.place)::int AS best_place,
+            COALESCE(SUM(e.sets_won), 0)::int  AS sets_won,
+            COALESCE(SUM(e.sets_lost), 0)::int AS sets_lost
+       FROM knockout_entries e
+       JOIN knockout_tournaments k ON k.tournament_id = e.tournament_id
+      WHERE k.poolhall_id = $1 AND k.status = 'finished' AND e.place IS NOT NULL
+      GROUP BY e.player_id`,
+    [hallId]
+  );
+  return new Map(r.rows.map(x => [x.player_id, x]));
+}
+router.liveKnockoutLifetime = liveKnockoutLifetime;
+
+// Cross-event Knockout standings for halladmin/standings.html (type=knockout). Same shape as /hall/chip-tag-standings.
+// Optional ?tag_ids=1,2 (OR across tags). Tags sit on a TIER, so a tag filter counts only the entries in tiers carrying
+// it: "U14" never picks up the U18 bracket of the same event. `tags` on a player = every tag on any tier counted here.
+// Ranked titles, then sets won, then fewest sets lost. Earnings are admin-only, never on a public page.
+router.get('/hall/knockout-tag-standings', requireAuth, requireHallAuth, route(async (req, res) => {
+  let tagIds = String(req.query.tag_ids || '').split(',').map(s => parseInt(s, 10)).filter(n => !isNaN(n));
+  let tags = [];
+  if (tagIds.length) {
+    const t = await pool.query(
+      `SELECT id, name, is_active FROM event_tags WHERE id = ANY($1::int[]) AND poolhall_id = $2`, [tagIds, req.hallId]
+    );
+    tags = t.rows;
+    if (!tags.length) throw httpErr(404, 'No matching tags found');
+    tagIds = tags.map(x => x.id);
+  }
+  const scope = `
+      FROM knockout_entries e
+      JOIN knockout_tournaments k ON k.tournament_id = e.tournament_id
+     WHERE k.poolhall_id = $1 AND k.status = 'finished' AND e.place IS NOT NULL
+       AND ($2::int[] IS NULL OR EXISTS (
+             SELECT 1 FROM knockout_event_tags ket
+              WHERE ket.tournament_id = e.tournament_id AND ket.tier_idx = e.tier_idx AND ket.tag_id = ANY($2::int[])))`;
+  const params = [req.hallId, tagIds.length ? tagIds : null];
+
+  const count = await pool.query(`SELECT COUNT(DISTINCT e.tournament_id)::int AS n ${scope}`, params);
+  const rows = await pool.query(
+    `SELECT p.player_id, p.first_name, p.last_name, p.hall_rating, s.events_played, s.titles, s.best_place,
+            s.sets_won, s.sets_lost, s.earnings
+       FROM (SELECT e.player_id,
+                    COUNT(*)::int AS events_played,
+                    COUNT(*) FILTER (WHERE e.place = 1)::int AS titles,
+                    MIN(e.place)::int AS best_place,
+                    COALESCE(SUM(e.sets_won), 0)::int  AS sets_won,
+                    COALESCE(SUM(e.sets_lost), 0)::int AS sets_lost,
+                    COALESCE(SUM(e.payout), 0)::numeric AS earnings
+               ${scope}
+              GROUP BY e.player_id) s
+       JOIN player p ON p.player_id = s.player_id`, params
+  );
+  const tagRows = await pool.query(
+    `SELECT DISTINCT s.player_id, et.id, et.name
+       FROM (SELECT e.player_id, e.tournament_id, e.tier_idx ${scope}) s
+       JOIN knockout_event_tags t2 ON t2.tournament_id = s.tournament_id AND t2.tier_idx = s.tier_idx
+       JOIN event_tags et ON et.id = t2.tag_id`, params
+  );
+  const tagsByPlayer = new Map();
+  for (const r of tagRows.rows) {
+    if (!tagsByPlayer.has(r.player_id)) tagsByPlayer.set(r.player_id, []);
+    tagsByPlayer.get(r.player_id).push({ id: r.id, name: r.name });
+  }
+
+  const players = rows.rows.map(r => ({
+    ...r,
+    first_name: r.first_name || '',
+    last_name: r.last_name || '',
+    hall_rating: r.hall_rating != null ? Number(r.hall_rating) : null,
+    earnings: Math.round(Number(r.earnings) * 100) / 100,
+    tags: (tagsByPlayer.get(r.player_id) || []).sort((a, b) => a.name.localeCompare(b.name))
+  })).sort((a, b) => (b.titles - a.titles) || (b.sets_won - a.sets_won) || (a.sets_lost - b.sets_lost)
+                     || a.last_name.localeCompare(b.last_name) || a.first_name.localeCompare(b.first_name));
+
+  // Standard competition ranking on the same keys the sort uses.
+  const key = p => `${p.titles}|${p.sets_won}|${p.sets_lost}`;
+  const n = new Map();
+  for (const p of players) n.set(key(p), (n.get(key(p)) || 0) + 1);
+  players.forEach((p, i) => {
+    const prev = players[i - 1];
+    p.placement = prev && key(prev) === key(p) ? prev.placement : i + 1;
+    p.shared_placement = n.get(key(p)) > 1;
+  });
+  res.json({ tags, tournament_count: count.rows[0].n, players });
+}));
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════
+// Site admin — orphan cleanup for siteadmin/database.html (2026-12-26). Same shape and rules as the chip / Try League /
+// Round Robin orphan routes in server.js: events still in setup or running, any hall; the delete writes no audit row,
+// only a server log line. Difference: a finished event is refused — it isn't an orphan, and deleting it here would
+// take real results off players with nothing in the audit log. The hall's own delete (audited) covers that.
+// ═══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════
+router.get('/admin/db/knockout-orphans', requireAuth, requireSiteAdmin, route(async (req, res) => {
+  const minDays = parseInt(req.query.min_age_days, 10);
+  if (isNaN(minDays) || minDays < 0) throw httpErr(400, 'min_age_days must be a non-negative integer');
+  const r = await pool.query(
+    `SELECT k.tournament_id, k.name, k.status, k.created_at,
+            ph.poolhall_id, ph.poolhall_name, ph.city, ph.province_state,
+            EXTRACT(EPOCH FROM (NOW() - k.created_at)) / 86400 AS age_days,
+            (SELECT COUNT(*)::int FROM knockout_entries e WHERE e.tournament_id = k.tournament_id) AS player_count
+       FROM knockout_tournaments k JOIN poolhall ph ON ph.poolhall_id = k.poolhall_id
+      WHERE k.status IN ('setup', 'running')
+        AND k.created_at < NOW() - ($1 || ' days')::INTERVAL
+      ORDER BY k.created_at ASC`,
+    [minDays]
+  );
+  res.json({ orphans: r.rows });
+}));
+
+router.delete('/admin/db/knockout-tournaments/:id', requireAuth, requireSiteAdmin, route(async (req, res) => {
+  const id = intParam(req.params.id, 'id');
+  // Status is checked in the DELETE itself, so an event finished after the page loaded is never removed.
+  const r = await pool.query(
+    `DELETE FROM knockout_tournaments k USING poolhall ph
+      WHERE k.tournament_id = $1 AND ph.poolhall_id = k.poolhall_id AND k.status IN ('setup', 'running')
+      RETURNING k.tournament_id, k.name, k.status, ph.poolhall_name`, [id]
+  );
+  if (!r.rows.length) {
+    const there = await pool.query(`SELECT 1 FROM knockout_tournaments WHERE tournament_id = $1`, [id]);
+    if (there.rows.length) throw httpErr(409, 'This knockout has finished, so it is not an orphan');
+    throw httpErr(404, 'Knockout not found');
+  }
+  const t = r.rows[0];
+  console.log(`[ADMIN DELETE] knockout tournament_id=${t.tournament_id} name="${t.name}" hall="${t.poolhall_name}" status=${t.status} deleted_by=user_id:${req.user.user_id}`);
+  res.json({ deleted: true, tournament_id: t.tournament_id, name: t.name });
 }));
 
 // ═══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════

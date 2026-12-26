@@ -818,11 +818,12 @@ app.get('/hall/stats', requireAuth, requireHallAuth, async (req, res) => {
 });
 
 // ── GET /hall/players ─────────────────────────────────────────────────────────
-// Returns players with lifetime Try League / Round Robin / Chip stats (0 when none).
+// Returns players with lifetime Try League / Round Robin / Chip / Knockout stats (0 when none; ko_best_place null).
 // 2026-12-19: counted LIVE from the hall's finished events (liveTryLeagueLifetime /
 // liveRoundRobinLifetime / chip's liveChipLifetime) instead of the cached
 // *_player_stats tables, which drifted from Standings — see liveTryLeagueLifetime.
 const chipRoutes = require('./routes/chip');
+const knockoutRoutes = require('./routes/knockout'); // 2026-12-26 — ko_* fields
 app.get('/hall/players', requireAuth, requireHallAuth, async (req, res) => {
   try {
     const result = await pool.query(
@@ -834,13 +835,14 @@ app.get('/hall/players', requireAuth, requireHallAuth, async (req, res) => {
        ORDER BY p.last_name ASC, p.first_name ASC`,
       [req.hallId]
     );
-    const [tl, rr, chip] = await Promise.all([
+    const [tl, rr, chip, ko] = await Promise.all([
       liveTryLeagueLifetime(pool, req.hallId),
       liveRoundRobinLifetime(pool, req.hallId),
-      chipRoutes.liveChipLifetime(pool, req.hallId)
+      chipRoutes.liveChipLifetime(pool, req.hallId),
+      knockoutRoutes.liveKnockoutLifetime(pool, req.hallId)
     ]);
     const players = result.rows.map(p => {
-      const t = tl.get(p.player_id), r = rr.get(p.player_id), c = chip.get(p.player_id);
+      const t = tl.get(p.player_id), r = rr.get(p.player_id), c = chip.get(p.player_id), k = ko.get(p.player_id);
       return {
         ...p,
         tl_wins:          t ? t.wins : 0,
@@ -851,7 +853,12 @@ app.get('/hall/players', requireAuth, requireHallAuth, async (req, res) => {
         rr_tournaments:   r ? r.tournaments : 0,
         chip_wins:        c ? c.wins : 0,
         chip_losses:      c ? c.losses : 0,
-        chip_tournaments: c ? c.tournaments_played : 0
+        chip_tournaments: c ? c.tournaments_played : 0,
+        ko_events:        k ? k.events_played : 0,
+        ko_titles:        k ? k.titles : 0,
+        ko_best_place:    k ? k.best_place : null,
+        ko_sets_won:      k ? k.sets_won : 0,
+        ko_sets_lost:     k ? k.sets_lost : 0
       };
     });
     res.json({ players });
