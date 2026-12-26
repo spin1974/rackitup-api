@@ -1,5 +1,11 @@
 // routes/knockout.js — Knockout (single / double elimination): hall admin + public routes.
-// v0.1.7 · buildStamp 2026-12-26
+// v0.1.8 · buildStamp 2026-12-26
+// v0.1.8: ONE OFF knockouts, same rules as Chip's (routes/chip.js). Players are guests, typed in for the night; nothing is
+//         kept: Finish (POST …/finish-one-off) and Delete erase the event, its brackets AND its guests in one transaction,
+//         with a bare audit row (no names). A guest is a real `player` row, born soft-deleted and tagged with
+//         player.guest_knockout_id, so every Players DB list, standings and stats query (deleted_at IS NULL) never sees it.
+//         A One Off never stays 'finished', so no lifetime stats, standings or Historical. No tags, no handicap, no Player
+//         Swap. Needs the 2026-12-26_knockout_one_off.sql migration first.
 // v0.1.7: lifetime stats counted live — GET /hall/knockout-tag-standings (unified Standings) and
 //         router.liveKnockoutLifetime (GET /hall/players); site-admin orphan cleanup — GET /admin/db/knockout-orphans,
 //         DELETE /admin/db/knockout-tournaments/:id. Additive only, no migration.
@@ -162,7 +168,7 @@ function mergeConfig(base, patch) {
 // ── Loading ────────────────────────────────────────────────────────────────────────────────────────────────────────────
 async function getTournament(db, id, hallId, { lock = false } = {}) {
   const r = await db.query(
-    `SELECT tournament_id, poolhall_id, name, status, config, public_id, created_at, started_at, finished_at, updated_at
+    `SELECT tournament_id, poolhall_id, name, status, config, public_id, is_one_off, created_at, started_at, finished_at, updated_at
        FROM knockout_tournaments WHERE tournament_id = $1 AND poolhall_id = $2 ${lock ? 'FOR UPDATE' : ''}`,
     [id, hallId]
   );
@@ -180,6 +186,36 @@ async function getTier(db, tournamentId, tierIdx, { lock = false } = {}) {
   return r.rows[0];
 }
 
+// One Off guards.
+const noHandicap = (t, cfg) => {
+  if (t.is_one_off && cfg.handicap.enabled) throw httpErr(400, 'A One Off knockout has no handicap: guests carry no rating');
+};
+
+// Erase a One Off and everything that belongs to it, on `client` (the caller owns the transaction and has locked the event
+// row). Guests go last: entries and matches point at them. Returns the counts for the audit row.
+async function wipeOneOff(client, id, hallId) {
+  const own = await client.query(
+    `SELECT 1 FROM knockout_tournaments WHERE tournament_id = $1 AND poolhall_id = $2 AND is_one_off = true FOR UPDATE`, [id, hallId]
+  );
+  if (!own.rows.length) throw httpErr(404, 'One Off knockout not found');
+  const counts = await client.query(
+    `SELECT (SELECT COUNT(*)::int FROM knockout_entries WHERE tournament_id = $1) AS player_count,
+            (SELECT COUNT(*)::int FROM knockout_matches WHERE tournament_id = $1 AND status = 'done' AND NOT is_bye) AS matches_done`, [id]
+  );
+  await client.query(`DELETE FROM knockout_matches WHERE tournament_id = $1`, [id]);
+  await client.query(`DELETE FROM knockout_event_tags WHERE tournament_id = $1`, [id]);
+  await client.query(`DELETE FROM knockout_entries WHERE tournament_id = $1`, [id]);
+  await client.query(`DELETE FROM knockout_tiers WHERE tournament_id = $1`, [id]);
+  await client.query(`DELETE FROM knockout_tournaments WHERE tournament_id = $1`, [id]);
+  await client.query(`DELETE FROM player WHERE guest_knockout_id = $1 AND poolhall_id = $2`, [id, hallId]);
+  return counts.rows[0];
+}
+// The audit row of an erased One Off: no name, no roster, no results.
+const auditOneOff = (client, req, id, action, counts) => logEventAudit(client, {
+  poolhallId: req.hallId, eventType: EVENT_TYPE, eventId: id, action, req,
+  snapshot: { tournament_id: id, one_off: true }, detail: { one_off: true, ...counts }
+});
+
 const notFinished = t => { if (t.status === 'finished') throw httpErr(409, 'This knockout is finished'); };
 const tierInSetup = tier => {
   if (tier.status !== 'setup') throw httpErr(409, `Tier ${tier.name || tier.tier_idx} has its draw locked`);
@@ -190,7 +226,7 @@ async function getEntries(db, tournamentId, tierIdx = null) {
     `SELECT e.entry_id, e.player_id, e.tier_idx, e.draw_position, e.rating_snapshot, e.tier_snapshot,
             e.race_winners, e.race_losers, e.place, e.place_to, e.payout,
             e.sets_won, e.sets_lost, e.games_won, e.games_lost,
-            p.first_name, p.last_name, p.hall_rating, p.tier
+            p.first_name, COALESCE(p.last_name, '') AS last_name, p.hall_rating, p.tier
        FROM knockout_entries e JOIN player p ON p.player_id = e.player_id
       WHERE e.tournament_id = $1 ${tierIdx == null ? '' : 'AND e.tier_idx = $2'}
       ORDER BY e.tier_idx, e.draw_position NULLS LAST, p.last_name, p.first_name`,
@@ -418,7 +454,7 @@ function readGames(body, tierConfig, match) {
 // List (Historical tab uses the finished ones).
 router.get('/hall/knockout-tournaments', requireAuth, requireHallAuth, route(async (req, res) => {
   const r = await pool.query(
-    `SELECT kt.tournament_id, kt.name, kt.status, kt.config, kt.public_id, kt.created_at, kt.started_at, kt.finished_at,
+    `SELECT kt.tournament_id, kt.name, kt.status, kt.config, kt.public_id, kt.is_one_off, kt.created_at, kt.started_at, kt.finished_at,
             (SELECT COUNT(*)::int FROM knockout_entries e WHERE e.tournament_id = kt.tournament_id) AS player_count,
             (SELECT COUNT(*)::int FROM knockout_tiers t WHERE t.tournament_id = kt.tournament_id) AS tier_count,
             COALESCE((SELECT json_agg(json_build_object('tier_idx', ket.tier_idx, 'id', et.id, 'name', et.name,
@@ -437,6 +473,8 @@ router.post('/hall/knockout-tournaments', requireAuth, requireHallAdmin, route(a
   if (!name) throw httpErr(400, 'Knockout name is required');
   if (name.length > 120) throw httpErr(400, 'Name is too long (120 characters max)');
   const config = normalizeConfig(req.body.config);
+  const isOneOff = req.body.is_one_off === true;
+  noHandicap({ is_one_off: isOneOff }, config);
   const tournament = await inTx(async client => {
     // One active event per hall. Lock the hall's rows so two creates can't both pass the check.
     await client.query(`SELECT pg_advisory_xact_lock(hashtext('knockout_create'), $1)`, [req.hallId]);
@@ -446,10 +484,10 @@ router.post('/hall/knockout-tournaments', requireAuth, requireHallAdmin, route(a
     );
     if (active.rows.length) throw httpErr(409, 'A knockout is already active. Finish it before creating a new one.');
     const r = await client.query(
-      `INSERT INTO knockout_tournaments (poolhall_id, name, config, public_id)
-       VALUES ($1, $2, $3, LEFT(MD5(RANDOM()::TEXT), 12))
-       RETURNING tournament_id, poolhall_id, name, status, config, public_id, created_at`,
-      [req.hallId, name, JSON.stringify(config)]
+      `INSERT INTO knockout_tournaments (poolhall_id, name, config, public_id, is_one_off)
+       VALUES ($1, $2, $3, LEFT(MD5(RANDOM()::TEXT), 12), $4)
+       RETURNING tournament_id, poolhall_id, name, status, config, public_id, is_one_off, created_at`,
+      [req.hallId, name, JSON.stringify(config), isOneOff]
     );
     await client.query(
       `INSERT INTO knockout_tiers (tournament_id, tier_idx, name, config) VALUES ($1, 0, NULL, $2)`,
@@ -483,6 +521,7 @@ router.put('/hall/knockout-tournaments/:id', requireAuth, requireHallAdmin, rout
     if (req.body.config !== undefined) {
       const oldCfg = normalizeConfig(t.config);
       const newCfg = mergeConfig(oldCfg, req.body.config);
+      noHandicap(t, newCfg);
       await client.query(`UPDATE knockout_tournaments SET config = $2, updated_at = NOW() WHERE tournament_id = $1`,
         [id, JSON.stringify(newCfg)]);
       const tiers = await client.query(
@@ -500,10 +539,14 @@ router.put('/hall/knockout-tournaments/:id', requireAuth, requireHallAdmin, rout
   res.json(await fullEvent(pool, id, req.hallId));
 }));
 
-// Delete — any status. Cascades tiers, entries, matches and tags. Lifetime stats already written by a Finish stay.
+// Delete — any status. Cascades tiers, entries, matches and tags. Lifetime stats are counted live, so they drop too.
 router.delete('/hall/knockout-tournaments/:id', requireAuth, requireHallAdmin, route(async (req, res) => {
   const id = intParam(req.params.id, 'id');
   const t = await getTournament(pool, id, req.hallId);
+  if (t.is_one_off) {
+    await inTx(async client => auditOneOff(client, req, id, 'deleted', await wipeOneOff(client, id, req.hallId)));
+    return res.json({ message: 'Knockout deleted', tournament: { tournament_id: id, name: t.name } });
+  }
   const counts = await pool.query(
     `SELECT (SELECT COUNT(*)::int FROM knockout_entries WHERE tournament_id = $1) AS player_count,
             (SELECT COUNT(*)::int FROM knockout_tiers   WHERE tournament_id = $1) AS tier_count,
@@ -538,6 +581,7 @@ router.post('/hall/knockout-tournaments/:id/tiers', requireAuth, requireHallAdmi
     const next = await client.query(`SELECT COALESCE(MAX(tier_idx), -1) + 1 AS idx FROM knockout_tiers WHERE tournament_id = $1`, [id]);
     const name = req.body.name ? String(req.body.name).trim().slice(0, 60) : null;
     const cfg = req.body.config ? mergeConfig(normalizeConfig(t.config), req.body.config) : normalizeConfig(t.config);
+    noHandicap(t, cfg);
     await client.query(`INSERT INTO knockout_tiers (tournament_id, tier_idx, name, config) VALUES ($1, $2, $3, $4)`,
       [id, next.rows[0].idx, name, JSON.stringify(cfg)]);
   });
@@ -564,6 +608,7 @@ router.put('/hall/knockout-tournaments/:id/tiers/:tierIdx', requireAuth, require
         if (blocked.length) throw httpErr(409, `The draw is locked — ${blocked.join(', ')} can no longer change`);
       }
       const cfg = mergeConfig(normalizeConfig(tier.config), req.body.config);
+      noHandicap(t, cfg);
       await client.query(`UPDATE knockout_tiers SET config = $3, updated_at = NOW() WHERE tournament_id = $1 AND tier_idx = $2`,
         [id, tierIdx, JSON.stringify(cfg)]);
     }
@@ -678,7 +723,8 @@ router.put('/hall/knockout-tournaments/:id/tiers/:tierIdx/tags', requireAuth, re
   const tagIds = Array.isArray(req.body.tag_ids) ? [...new Set(req.body.tag_ids.map(n => parseInt(n, 10)))] : [];
   if (tagIds.some(n => !Number.isInteger(n))) throw httpErr(400, 'tag_ids must be integers');
   const tags = await inTx(async client => {
-    await getTournament(client, id, req.hallId);
+    const t = await getTournament(client, id, req.hallId);
+    if (t.is_one_off) throw httpErr(409, 'A One Off knockout cannot have tags');
     await getTier(client, id, tierIdx, { lock: true });
     if (tagIds.length) {
       const valid = await client.query(`SELECT id FROM event_tags WHERE poolhall_id = $1 AND id = ANY($2::int[])`, [req.hallId, tagIds]);
@@ -711,6 +757,7 @@ router.post('/hall/knockout-tournaments/:id/entries', requireAuth, requireHallAd
   const added = await inTx(async client => {
     const t = await getTournament(client, id, req.hallId, { lock: true });
     notFinished(t);
+    if (t.is_one_off) throw httpErr(409, 'A One Off knockout takes guests only');
     const tier = await getTier(client, id, tierIdx, { lock: true });
     tierInSetup(tier);
     const ok = await client.query(
@@ -728,6 +775,40 @@ router.post('/hall/knockout-tournaments/:id/entries', requireAuth, requireHallAd
   res.status(201).json({ added, ...(await fullEvent(pool, id, req.hallId)) });
 }));
 
+// One Off: add a guest — { first_name, last_name?, tier_idx? }. Creates the guest `player` row (soft-deleted from birth, no
+// rating, tagged with this event) and the entry together. Two guests can't have exactly the same name: the bracket and the
+// tap-the-winner buttons could not tell them apart.
+router.post('/hall/knockout-tournaments/:id/guests', requireAuth, requireHallAdmin, route(async (req, res) => {
+  const id = intParam(req.params.id, 'id');
+  const clean = v => String(v || '').trim().replace(/\s+/g, ' ').slice(0, 60);
+  const first = clean(req.body.first_name), last = clean(req.body.last_name);
+  if (!first) throw httpErr(400, 'Guest name is required');
+  const tierIdx = req.body.tier_idx == null ? 0 : intParam(req.body.tier_idx, 'tier');
+  const guest = await inTx(async client => {
+    const t = await getTournament(client, id, req.hallId, { lock: true });
+    if (!t.is_one_off) throw httpErr(409, 'Guests can only be added to a One Off knockout');
+    notFinished(t);
+    tierInSetup(await getTier(client, id, tierIdx, { lock: true }));
+    const have = await client.query(
+      `SELECT COUNT(*)::int AS n,
+              COUNT(*) FILTER (WHERE LOWER(TRIM(first_name || ' ' || COALESCE(last_name, ''))) = LOWER($2))::int AS same
+         FROM player WHERE guest_knockout_id = $1`, [id, `${first} ${last}`.trim()]
+    );
+    if (have.rows[0].n >= 128) throw httpErr(409, 'A One Off knockout is limited to 128 guests');
+    if (have.rows[0].same) throw httpErr(409, `There is already a guest called ${`${first} ${last}`.trim()} — add an initial to tell them apart`);
+    const p = await client.query(
+      `INSERT INTO player (poolhall_id, first_name, last_name, guest_knockout_id, deleted_at)
+       VALUES ($1, $2, $3, $4, NOW()) RETURNING player_id, first_name, last_name`,
+      [req.hallId, first, last || null, id]
+    );
+    await client.query(`INSERT INTO knockout_entries (tournament_id, player_id, tier_idx) VALUES ($1, $2, $3)`,
+      [id, p.rows[0].player_id, tierIdx]);
+    await clearDraw(client, id, tierIdx);
+    return p.rows[0];
+  });
+  res.status(201).json({ added: [guest.player_id], ...(await fullEvent(pool, id, req.hallId)) });
+}));
+
 router.delete('/hall/knockout-tournaments/:id/entries/:playerId', requireAuth, requireHallAdmin, route(async (req, res) => {
   const id = intParam(req.params.id, 'id');
   const pid = intParam(req.params.playerId, 'player');
@@ -739,6 +820,8 @@ router.delete('/hall/knockout-tournaments/:id/entries/:playerId', requireAuth, r
     const tier = await getTier(client, id, e.rows[0].tier_idx, { lock: true });
     tierInSetup(tier);
     await client.query(`DELETE FROM knockout_entries WHERE tournament_id = $1 AND player_id = $2`, [id, pid]);
+    // One Off: the guest exists only for this event, and a tier in setup has no matches pointing at him.
+    if (t.is_one_off) await client.query(`DELETE FROM player WHERE player_id = $1 AND guest_knockout_id = $2`, [pid, id]);
     await clearDraw(client, id, tier.tier_idx);
   });
   res.json(await fullEvent(pool, id, req.hallId));
@@ -1038,54 +1121,78 @@ router.post('/hall/knockout-tournaments/:id/matches/:matchId/rollback', requireA
 // Finish — places, payouts, records, lifetime stats
 // ═══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════
 // Every tier with players must have a champion. Tiers left empty are ignored. Payouts come from each tier's config.
+// Shared by Finish and a One Off's Finish: writes places, payouts and records on the entries and marks the event finished.
+// `lifetime` = also add to knockout_player_stats. Returns [{ tier_idx, champion_id, players }].
+async function recordFinish(client, id, hallId, { lifetime }) {
+  const tiers = await client.query(`SELECT tier_idx, name, config, status FROM knockout_tiers WHERE tournament_id = $1 ORDER BY tier_idx FOR UPDATE`, [id]);
+  const out = [];
+  for (const tier of tiers.rows) {
+    const entries = await getEntries(client, id, tier.tier_idx);
+    if (!entries.length) continue;
+    if (tier.status !== 'done') throw httpErr(409, `Tier ${tier.name || tier.tier_idx} has not finished yet`);
+    const rows = await getMatchRows(client, id, tier.tier_idx);
+    const state = stateFromRows(rows);
+    const places = K.finishingPlaces(state);
+    const records = liveRecords(rows);
+    const cfg = normalizeConfig(tier.config);
+    for (const p of places) {
+      const rec = records.get(p.player_id) || { sets_won: 0, sets_lost: 0, games_won: 0, games_lost: 0 };
+      const tracked = rows.some(r => r.p1_games != null && (r.p1_id === p.player_id || r.p2_id === p.player_id));
+      await client.query(
+        `UPDATE knockout_entries SET place = $3, place_to = $4, payout = $5, sets_won = $6, sets_lost = $7, games_won = $8, games_lost = $9
+          WHERE tournament_id = $1 AND player_id = $2`,
+        [id, p.player_id, p.place, p.place_to, payoutFor(cfg.payouts, p.place, p.place_to),
+         rec.sets_won, rec.sets_lost, tracked ? rec.games_won : null, tracked ? rec.games_lost : null]
+      );
+      if (lifetime) await client.query(
+        `INSERT INTO knockout_player_stats (player_id, poolhall_id, events_played, titles, best_place, sets_won, sets_lost, updated_at)
+         VALUES ($1, $2, 1, $3, $4, $5, $6, NOW())
+         ON CONFLICT (player_id, poolhall_id) DO UPDATE SET
+           events_played = knockout_player_stats.events_played + 1,
+           titles        = knockout_player_stats.titles + EXCLUDED.titles,
+           best_place    = LEAST(knockout_player_stats.best_place, EXCLUDED.best_place),
+           sets_won      = knockout_player_stats.sets_won + EXCLUDED.sets_won,
+           sets_lost     = knockout_player_stats.sets_lost + EXCLUDED.sets_lost,
+           updated_at    = NOW()`,
+        [p.player_id, hallId, p.place === 1 ? 1 : 0, p.place, rec.sets_won, rec.sets_lost]
+      );
+    }
+    out.push({ tier_idx: tier.tier_idx, champion_id: K.champion(state), players: places.length });
+  }
+  if (!out.length) throw httpErr(409, 'Nothing to finish — no tier has players');
+  await client.query(`UPDATE knockout_tournaments SET status = 'finished', finished_at = NOW(), updated_at = NOW() WHERE tournament_id = $1`, [id]);
+  return out;
+}
+
 router.post('/hall/knockout-tournaments/:id/finish', requireAuth, requireHallAdmin, route(async (req, res) => {
   const id = intParam(req.params.id, 'id');
   const summary = await inTx(async client => {
     const t = await getTournament(client, id, req.hallId, { lock: true });
     notFinished(t);
-    const tiers = await client.query(`SELECT tier_idx, name, config, status FROM knockout_tiers WHERE tournament_id = $1 ORDER BY tier_idx FOR UPDATE`, [id]);
-    const out = [];
-    for (const tier of tiers.rows) {
-      const entries = await getEntries(client, id, tier.tier_idx);
-      if (!entries.length) continue;
-      if (tier.status !== 'done') throw httpErr(409, `Tier ${tier.name || tier.tier_idx} has not finished yet`);
-      const rows = await getMatchRows(client, id, tier.tier_idx);
-      const state = stateFromRows(rows);
-      const places = K.finishingPlaces(state);
-      const records = liveRecords(rows);
-      const cfg = normalizeConfig(tier.config);
-      for (const p of places) {
-        const rec = records.get(p.player_id) || { sets_won: 0, sets_lost: 0, games_won: 0, games_lost: 0 };
-        const tracked = rows.some(r => r.p1_games != null && (r.p1_id === p.player_id || r.p2_id === p.player_id));
-        await client.query(
-          `UPDATE knockout_entries SET place = $3, place_to = $4, payout = $5, sets_won = $6, sets_lost = $7, games_won = $8, games_lost = $9
-            WHERE tournament_id = $1 AND player_id = $2`,
-          [id, p.player_id, p.place, p.place_to, payoutFor(cfg.payouts, p.place, p.place_to),
-           rec.sets_won, rec.sets_lost, tracked ? rec.games_won : null, tracked ? rec.games_lost : null]
-        );
-        await client.query(
-          `INSERT INTO knockout_player_stats (player_id, poolhall_id, events_played, titles, best_place, sets_won, sets_lost, updated_at)
-           VALUES ($1, $2, 1, $3, $4, $5, $6, NOW())
-           ON CONFLICT (player_id, poolhall_id) DO UPDATE SET
-             events_played = knockout_player_stats.events_played + 1,
-             titles        = knockout_player_stats.titles + EXCLUDED.titles,
-             best_place    = LEAST(knockout_player_stats.best_place, EXCLUDED.best_place),
-             sets_won      = knockout_player_stats.sets_won + EXCLUDED.sets_won,
-             sets_lost     = knockout_player_stats.sets_lost + EXCLUDED.sets_lost,
-             updated_at    = NOW()`,
-          [p.player_id, req.hallId, p.place === 1 ? 1 : 0, p.place, rec.sets_won, rec.sets_lost]
-        );
-      }
-      out.push({ tier_idx: tier.tier_idx, champion_id: K.champion(state), players: places.length });
-    }
-    if (!out.length) throw httpErr(409, 'Nothing to finish — no tier has players');
-    await client.query(`UPDATE knockout_tournaments SET status = 'finished', finished_at = NOW(), updated_at = NOW() WHERE tournament_id = $1`, [id]);
+    if (t.is_one_off) throw httpErr(409, 'A One Off knockout is erased when it finishes — reload this page to finish it');
+    const out = await recordFinish(client, id, req.hallId, { lifetime: true });
     await logEventAudit(client, {
       poolhallId: req.hallId, eventType: EVENT_TYPE, eventId: id, action: 'finished', req, snapshot: t, detail: { tiers: out }
     });
     return out;
   });
   res.json({ finished: summary, ...(await fullEvent(pool, id, req.hallId)) });
+}));
+
+// One Off: Finish = erase. Works out the final places and payouts, reads the finished event into the response, then deletes
+// everything — all in one transaction, so nothing is ever visible as finished and a failure erases nothing. The response is
+// the only copy: the page keeps it on screen for a screenshot.
+router.post('/hall/knockout-tournaments/:id/finish-one-off', requireAuth, requireHallAdmin, route(async (req, res) => {
+  const id = intParam(req.params.id, 'id');
+  const out = await inTx(async client => {
+    const t = await getTournament(client, id, req.hallId, { lock: true });
+    if (!t.is_one_off) throw httpErr(409, 'Not a One Off knockout — finish it the normal way');
+    const finished = await recordFinish(client, id, req.hallId, { lifetime: false });
+    const final = await fullEvent(client, id, req.hallId);
+    await auditOneOff(client, req, id, 'finished', await wipeOneOff(client, id, req.hallId));
+    return { finished, erased: true, ...final };
+  });
+  res.json(out);
 }));
 
 // ═══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════
@@ -1212,6 +1319,17 @@ router.get('/admin/db/knockout-orphans', requireAuth, requireSiteAdmin, route(as
 
 router.delete('/admin/db/knockout-tournaments/:id', requireAuth, requireSiteAdmin, route(async (req, res) => {
   const id = intParam(req.params.id, 'id');
+  // A One Off also has guest player rows to erase.
+  const oo = await pool.query(
+    `SELECT k.tournament_id, k.poolhall_id, k.name, k.status, ph.poolhall_name FROM knockout_tournaments k
+       JOIN poolhall ph ON ph.poolhall_id = k.poolhall_id WHERE k.tournament_id = $1 AND k.is_one_off = true`, [id]
+  );
+  if (oo.rows.length) {
+    const o = oo.rows[0];
+    await inTx(client => wipeOneOff(client, id, o.poolhall_id));
+    console.log(`[ADMIN DELETE] knockout (One Off) tournament_id=${id} hall="${o.poolhall_name}" status=${o.status} deleted_by=user_id:${req.user.user_id}`);
+    return res.json({ deleted: true, tournament_id: id, name: o.name });
+  }
   // Status is checked in the DELETE itself, so an event finished after the page loaded is never removed.
   const r = await pool.query(
     `DELETE FROM knockout_tournaments k USING poolhall ph
@@ -1321,7 +1439,7 @@ const swap = {
       `SELECT k.tournament_id AS event_id, k.name, k.status, k.created_at, k.started_at, k.finished_at,
               (SELECT COUNT(*)::int FROM knockout_entries e WHERE e.tournament_id = k.tournament_id) AS player_count
          FROM knockout_tournaments k
-        WHERE k.poolhall_id = $1 AND k.status IN ('running', 'finished')
+        WHERE k.poolhall_id = $1 AND k.status IN ('running', 'finished') AND k.is_one_off = false
         ORDER BY COALESCE(k.finished_at, k.started_at, k.created_at) DESC
         LIMIT 200`,
       [hallId]
@@ -1331,6 +1449,7 @@ const swap = {
 
   async listPlayers(db, hallId, eventId) {
     const t = await getTournament(db, eventId, hallId);
+    if (t.is_one_off) throw httpErr(409, 'One Off knockouts use guests and can\'t be swapped');
     const r = await db.query(
       `SELECT e.player_id, p.first_name, p.last_name, p.home_town, p.hall_rating, e.tier_idx, t.name AS tier_name,
               COALESCE(t.name, 'Tier ' || (e.tier_idx + 1)) AS group_label,
@@ -1350,6 +1469,7 @@ const swap = {
   async swapPlayer(client, req, eventId, fromId, toId) {
     if (fromId === toId) throw httpErr(400, 'Pick a different player to swap in');
     const t = await getTournament(client, eventId, req.hallId, { lock: true });
+    if (t.is_one_off) throw httpErr(409, 'One Off knockouts use guests and can\'t be swapped');
     if (t.status === 'setup') throw httpErr(409, 'This knockout is still in setup — use Remove / Add on its Players tab');
     // Same lock order as the result routes (event, then tiers), so a swap and a result entry never interleave.
     await client.query(`SELECT tier_idx FROM knockout_tiers WHERE tournament_id = $1 ORDER BY tier_idx FOR UPDATE`, [eventId]);
