@@ -1,5 +1,10 @@
 // routes/knockout.js — Knockout (single / double elimination): hall admin + public routes.
-// v0.1.8 · buildStamp 2026-12-26
+// v0.1.9 · buildStamp 2026-12-26
+// v0.1.9: PRIZE MONEY (lib/knockout-money.js) — entry fee × players (or a typed total), minus a green fee (per player, % of
+//         the take or flat), gives the pot; payouts are suggested for the field size, own %, or own $. fullEvent adds
+//         tiers[].money; Finish pays from it. No migration (config jsonb); events without the new keys behave as before.
+//         FIX: in a one-bracket event, payouts / track_games saved after the lock only reached the main settings, so Finish
+//         used the old ones. They now go through to the locked bracket.
 // v0.1.8: ONE OFF knockouts, same rules as Chip's (routes/chip.js). Players are guests, typed in for the night; nothing is
 //         kept: Finish (POST …/finish-one-off) and Delete erase the event, its brackets AND its guests in one transaction,
 //         with a bare audit row (no names). A guest is a real `player` row, born soft-deleted and tagged with
@@ -55,6 +60,7 @@ const pool = require('../db');
 const { requireAuth, requireSiteAdmin, requireHallAuth, requireHallAdmin } = require('../middleware/auth');
 const { logEventAudit } = require('../lib/audit');
 const K = require('../lib/knockout-bracket');
+const { MONEY_DEFAULTS, moneyFor } = require('../lib/knockout-money');
 
 const EVENT_TYPE = 'knockout';
 
@@ -112,10 +118,10 @@ const DEFAULT_CONFIG = Object.freeze({
   race: { winners: 7, losers: 5 },
   handicap: { enabled: false, basis: 'hall_rating', bands: [], tiers: {} },
   track_games: false, use_tables: false, tables: [],
-  prize_pool: 0, payouts: []
+  prize_pool: 0, payouts: [], ...MONEY_DEFAULTS
 });
 // What may still change in a tier once its draw is locked.
-const LOCKED_TIER_KEYS = new Set(['prize_pool', 'payouts', 'track_games', 'use_tables', 'tables']);
+const LOCKED_TIER_KEYS = new Set(['prize_pool', 'payouts', 'money_in', 'green_fee', 'split', 'track_games', 'use_tables', 'tables']);
 const TIER_LETTERS = ['A', 'B', 'C', 'D'];
 
 const isRace = n => Number.isInteger(n) && n >= 1 && n <= 99;
@@ -126,6 +132,8 @@ function normalizeConfig(input) {
   const c = { ...JSON.parse(JSON.stringify(DEFAULT_CONFIG)), ...(input || {}) };
   c.race = { ...DEFAULT_CONFIG.race, ...(input && input.race) };
   c.handicap = { ...DEFAULT_CONFIG.handicap, ...(input && input.handicap) };
+  c.money_in = { ...DEFAULT_CONFIG.money_in, ...(input && input.money_in) };
+  c.green_fee = { ...DEFAULT_CONFIG.green_fee, ...(input && input.green_fee) };
   if (c.format !== 'single' && c.format !== 'double') throw httpErr(400, 'format must be single or double');
   for (const k of ['true_double', 'third_place', 'track_games', 'use_tables']) {
     if (typeof c[k] !== 'boolean') throw httpErr(400, `${k} must be true or false`);
@@ -154,8 +162,17 @@ function normalizeConfig(input) {
     if (!p || !Number.isInteger(p.place) || p.place < 1) throw httpErr(400, 'Each payout needs a place of 1 or more');
     if (p.place_to == null) p.place_to = p.place;
     if (!Number.isInteger(p.place_to) || p.place_to < p.place) throw httpErr(400, 'A payout place_to must be ≥ its place');
+    if (p.amount == null) p.amount = 0;
     if (typeof p.amount !== 'number' || !(p.amount >= 0)) throw httpErr(400, 'Each payout amount must be 0 or more');
+    if (p.pct == null) p.pct = 0;
+    if (typeof p.pct !== 'number' || !(p.pct >= 0 && p.pct <= 100)) throw httpErr(400, 'Each payout percentage must be from 0 to 100');
   }
+  const mi = c.money_in, g = c.green_fee, isMoney = n => typeof n === 'number' && Number.isFinite(n) && n >= 0;
+  if (!['pool', 'per_player', 'total'].includes(mi.mode)) throw httpErr(400, 'money_in.mode must be pool, per_player or total');
+  if (!isMoney(mi.entry_fee) || !isMoney(mi.total)) throw httpErr(400, 'The entry fee and total taken must be 0 or more');
+  if (!['per_player', 'percent', 'flat'].includes(g.type)) throw httpErr(400, 'green_fee.type must be per_player, percent or flat');
+  if (!isMoney(g.amount) || (g.type === 'percent' && g.amount > 100)) throw httpErr(400, 'The green fee must be 0 or more (0 to 100 for a percentage)');
+  if (!['amount', 'percent', 'auto'].includes(c.split)) throw httpErr(400, 'split must be amount, percent or auto');
   return c;
 }
 
@@ -419,7 +436,7 @@ async function fullEvent(db, tournamentId, hallId) {
     const round1 = w1.length
       ? w1.map(m => [m.p1_id != null ? pos.get(m.p1_id) ?? null : null, m.p2_id != null ? pos.get(m.p2_id) ?? null : null])
       : (t.player_count >= 2 ? K.firstRoundPairs(t.player_count) : []);
-    return { ...t, round1 };
+    return { ...t, round1, money: moneyFor(normalizeConfig(t.config), t.player_count) };
   });
 
   // Table pool is hall-wide: the event config's tables, minus any on a match in play.
@@ -533,6 +550,13 @@ router.put('/hall/knockout-tournaments/:id', requireAuth, requireHallAdmin, rout
           await client.query(`UPDATE knockout_tiers SET config = $3, updated_at = NOW() WHERE tournament_id = $1 AND tier_idx = $2`,
             [id, tier.tier_idx, JSON.stringify(newCfg)]);
         }
+      }
+      // One bracket, already locked: the page still edits the "main" settings, so what may change after the lock goes to it too.
+      const all = await client.query(`SELECT tier_idx, config, status FROM knockout_tiers WHERE tournament_id = $1 FOR UPDATE`, [id]);
+      if (all.rows.length === 1 && all.rows[0].status !== 'setup') {
+        const patch = Object.fromEntries(Object.entries(req.body.config).filter(([k]) => LOCKED_TIER_KEYS.has(k)));
+        await client.query(`UPDATE knockout_tiers SET config = $3, updated_at = NOW() WHERE tournament_id = $1 AND tier_idx = $2`,
+          [id, all.rows[0].tier_idx, JSON.stringify(mergeConfig(normalizeConfig(all.rows[0].config), patch))]);
       }
     }
   });
@@ -1135,13 +1159,14 @@ async function recordFinish(client, id, hallId, { lifetime }) {
     const places = K.finishingPlaces(state);
     const records = liveRecords(rows);
     const cfg = normalizeConfig(tier.config);
+    const payouts = moneyFor(cfg, entries.length).payouts;
     for (const p of places) {
       const rec = records.get(p.player_id) || { sets_won: 0, sets_lost: 0, games_won: 0, games_lost: 0 };
       const tracked = rows.some(r => r.p1_games != null && (r.p1_id === p.player_id || r.p2_id === p.player_id));
       await client.query(
         `UPDATE knockout_entries SET place = $3, place_to = $4, payout = $5, sets_won = $6, sets_lost = $7, games_won = $8, games_lost = $9
           WHERE tournament_id = $1 AND player_id = $2`,
-        [id, p.player_id, p.place, p.place_to, payoutFor(cfg.payouts, p.place, p.place_to),
+        [id, p.player_id, p.place, p.place_to, payoutFor(payouts, p.place, p.place_to),
          rec.sets_won, rec.sets_lost, tracked ? rec.games_won : null, tracked ? rec.games_lost : null]
       );
       if (lifetime) await client.query(
