@@ -118,6 +118,7 @@ const { requireAuth, requireSiteAdmin, requireHallAuth, requireHallAdmin } = req
 // ── Event audit log helper ─────────────────────────────────────────────────────
 // Moved to lib/audit.js (2026-10-10) — see that file for the SAVEPOINT hardening notes.
 const { logEventAudit } = require('./lib/audit');
+const { matchResult } = require('./lib/league-scoring'); // 2026-12-29 — who won a League match
 
 // ── Health check ──────────────────────────────────────────────────────────────
 app.get('/health', (req, res) => {
@@ -6414,29 +6415,12 @@ app.get('/hall/leagues/:id/player-stats', requireAuth, requireHallAuth, async (r
 // ── Team Standings / Player Stats — written automatically when a night auto-completes ──
 // Chris's decisions (2026-07-12): write a new CUMULATIVE league_standings row
 // per team the instant a night auto-completes (not a per-week-only snapshot,
-// and not a manual recompute step). 'games_won' and 'rounds_won' are treated
-// as identical — each round is already one individual game, so there's only
-// one real calculation today; both surface in the UI as "Matches Won". Only
-// 'total_points' is a genuinely different calculation (sum of raw round
-// scores instead of a count of rounds won). Ties are explicitly NOT handled
-// yet — Chris's call: with an odd round count (5 rounds/night here) a tie on
-// matches-won shouldn't actually occur, so this is deferred rather than
-// designed around now. A tied night simply doesn't add a win or a loss for
-// either team; points still accumulate normally.
-
-// Determines whether a single matchup went to the home or away team
-// (true/false), or null if genuinely tied (deferred case above).
-function determineMatchupWinner(winCondition, homeMatchesWon, awayMatchesWon, homePoints, awayPoints) {
-  if (winCondition === 'total_points') {
-    if (homePoints > awayPoints) return true;
-    if (awayPoints > homePoints) return false;
-    return null;
-  }
-  // 'games_won' and 'rounds_won' — identical calculation, see note above
-  if (homeMatchesWon > awayMatchesWon) return true;
-  if (awayMatchesWon > homeMatchesWon) return false;
-  return null;
-}
+// and not a manual recompute step).
+// 2026-12-29: who won a match now comes from lib/league-scoring.js. The
+// league's win_condition decides first, then the rest of rounds -> points ->
+// games. Before this, 'rounds_won' counted individual games, so a 6-round
+// night could finish 15-15 and give neither team a win. Only a match level on
+// all three is a tie now: no win or loss for either team, points still count.
 
 // Writes one cumulative league_standings row for a team for this week,
 // built from whatever their most recent prior row was (any earlier
@@ -6545,7 +6529,7 @@ async function applyStandingsForCompletedNight(leagueId, nightId) {
 
     for (const m of matchupsRes.rows) {
       const resultsRes = await client.query(
-        `SELECT home_player_id, away_player_id, home_score, away_score
+        `SELECT round_number, home_player_id, away_player_id, home_score, away_score
            FROM league_matchup_results
           WHERE league_matchup_id = $1 AND is_current = true`,
         [m.id]
@@ -6553,23 +6537,15 @@ async function applyStandingsForCompletedNight(leagueId, nightId) {
       const results = resultsRes.rows;
       if (results.length === 0) continue; // nothing recorded for this matchup — defensive, shouldn't happen if it was actually marked completed
 
-      let homeMatchesWon = 0, awayMatchesWon = 0, homePoints = 0, awayPoints = 0;
-      for (const r of results) {
-        homePoints += r.home_score;
-        awayPoints += r.away_score;
-        if (r.home_score > r.away_score) homeMatchesWon++;
-        else if (r.away_score > r.home_score) awayMatchesWon++;
-      }
-
-      const homeWonNight = determineMatchupWinner(winCondition, homeMatchesWon, awayMatchesWon, homePoints, awayPoints);
+      const { home, away, winner } = matchResult(winCondition, results);
 
       await upsertCumulativeStanding(
         client, leagueId, m.home_team_id, weekNumber,
-        homeWonNight === true, homeWonNight === false, homePoints, awayPoints
+        winner === 'home', winner === 'away', home.points, away.points
       );
       await upsertCumulativeStanding(
         client, leagueId, m.away_team_id, weekNumber,
-        homeWonNight === false, homeWonNight === true, awayPoints, homePoints
+        winner === 'away', winner === 'home', away.points, home.points
       );
 
       for (const r of results) {
