@@ -118,7 +118,7 @@ const { requireAuth, requireSiteAdmin, requireHallAuth, requireHallAdmin } = req
 // ── Event audit log helper ─────────────────────────────────────────────────────
 // Moved to lib/audit.js (2026-10-10) — see that file for the SAVEPOINT hardening notes.
 const { logEventAudit } = require('./lib/audit');
-const { matchWinnerOrder, standingsOrder, nextOrders, matchResult, rankTeams } = require('./lib/league-scoring'); // 2026-12-29 — League match winner + standings ranking
+const { matchWinnerOrder, standingsOrder, standingsRankBy, nextScoring, matchResult, rankTeams } = require('./lib/league-scoring'); // 2026-12-29 — League match winner + standings ranking
 
 // ── Health check ──────────────────────────────────────────────────────────────
 app.get('/health', (req, res) => {
@@ -2869,7 +2869,7 @@ app.get('/public/roundrobin-tournaments/:publicId', async (req, res) => {
 // LEAGUE ENDPOINTS (Phase 1 — league CRUD + teams + roster)
 // ═══════════════════════════════════════════════════════════════════════════════
 
-// 2026-12-29: the Match Winner Order and Standings Order are fixed once the first
+// 2026-12-29: the Match Winner Order and Rank Teams By are fixed once the first
 // score is saved, so a season is always scored by one rule.
 async function leagueHasScores(leagueId) {
   const r = await pool.query(
@@ -2882,11 +2882,11 @@ async function leagueHasScores(leagueId) {
   );
   return r.rows[0].has_scores;
 }
-// A league row plus both orders worked out from its settings, so no page needs a default of its own.
-const withOrders = (league, orderLocked) => ({
+// A league row plus both of those settings, so no page needs a default of its own.
+const withScoring = (league, orderLocked) => ({
   ...league,
   match_winner_order: matchWinnerOrder(league),
-  standings_order: standingsOrder(league),
+  standings_rank_by: standingsRankBy(league),
   order_locked: orderLocked
 });
 
@@ -2963,8 +2963,8 @@ app.post('/hall/leagues', requireAuth, requireHallAdmin, async (req, res) => {
         matches_per_night || 5,
         preferred_rating_type || 'rating',
         rating_enforcement || 'warn',
-        win_condition || 'games_won',
-        tiebreaker_order ? JSON.stringify(tiebreaker_order) : JSON.stringify(standingsOrder({})),
+        win_condition || 'rounds_won', // 2026-12-29: new leagues start on the hall's own rule
+        tiebreaker_order ? JSON.stringify(tiebreaker_order) : JSON.stringify(['wins','points','head_to_head','playoff']),
         bye_handling || 'no_points',
         has_playoffs === true || has_playoffs === 'true' ? true : false,
         playoff_format || null,
@@ -2973,7 +2973,7 @@ app.post('/hall/leagues', requireAuth, requireHallAdmin, async (req, res) => {
         req.user.user_id
       ]
     );
-    res.status(201).json({ league: withOrders(result.rows[0], false) });
+    res.status(201).json({ league: withScoring(result.rows[0], false) });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -3002,7 +3002,7 @@ app.get('/hall/leagues/:id', requireAuth, requireHallAuth, async (req, res) => {
       [id]
     );
 
-    res.json({ league: withOrders(leagueResult.rows[0], await leagueHasScores(id)), teams: teamsResult.rows });
+    res.json({ league: withScoring(leagueResult.rows[0], await leagueHasScores(id)), teams: teamsResult.rows });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -3031,20 +3031,20 @@ app.put('/hall/leagues/:id', requireAuth, requireHallAdmin, async (req, res) => 
 
   try {
     const check = await pool.query(
-      `SELECT id, win_condition, tiebreaker_order, config FROM leagues WHERE id = $1 AND poolhall_id = $2`, [id, req.hallId]
+      `SELECT id, win_condition, config FROM leagues WHERE id = $1 AND poolhall_id = $2`, [id, req.hallId]
     );
     if (check.rows.length === 0) return res.status(404).json({ error: 'League not found' });
 
-    // Match Winner Order and Standings Order. win_condition always follows the
+    // Match Winner Order and Rank Teams By. win_condition always follows the
     // first Match Winner item. Unchanged values can be saved again at any time.
     const stored = check.rows[0];
-    const orders = nextOrders(stored, req.body);
+    const scoring = nextScoring(stored, req.body);
     const orderLocked = await leagueHasScores(id);
-    if (orders.changed && orderLocked) {
-      return res.status(409).json({ error: 'Scores have been entered, so the Match Winner Order and Standings Order can no longer be changed' });
+    if (scoring.changed && orderLocked) {
+      return res.status(409).json({ error: 'Scores have been entered, so the Match Winner Order and Rank Teams By can no longer be changed' });
     }
     const configToSave = (config || win_condition)
-      ? { ...(config || stored.config || {}), match_winner_order: orders.match }
+      ? { ...(config || stored.config || {}), match_winner_order: scoring.match, standings_rank_by: scoring.rank_by }
       : null;
 
     const result = await pool.query(
@@ -3081,8 +3081,8 @@ app.put('/hall/leagues/:id', requireAuth, requireHallAdmin, async (req, res) => 
         skip_dates ? JSON.stringify(skip_dates) : null,
         players_per_team || null, matches_per_night || null,
         preferred_rating_type || null, rating_enforcement || null,
-        orders.win_condition,
-        tiebreaker_order ? JSON.stringify(orders.standings) : null,
+        scoring.win_condition,
+        tiebreaker_order ? JSON.stringify(tiebreaker_order) : null,
         bye_handling || null,
         has_playoffs != null ? has_playoffs : null,
         playoff_format || null,
@@ -3092,7 +3092,7 @@ app.put('/hall/leagues/:id', requireAuth, requireHallAdmin, async (req, res) => 
         id, req.hallId
       ]
     );
-    res.json({ league: withOrders(result.rows[0], orderLocked) });
+    res.json({ league: withScoring(result.rows[0], orderLocked) });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -6390,16 +6390,16 @@ app.get('/hall/leagues/:id/matchups/:matchupId', requireAuth, requireHallAuth, a
 });
 
 // GET /hall/leagues/:id/standings — current cumulative standings, one row per
-// team (each team's latest league_standings row by week_number), ranked by the
-// league's Standings Order (rankTeams in lib/league-scoring.js). Wins and points
-// come from league_standings, written by applyStandingsForCompletedNight();
-// rounds won and head-to-head are worked out here from the same completed
+// team (each team's latest league_standings row by week_number), ranked by
+// season totals or matches won, whichever the league is set to
+// (standingsOrder in lib/league-scoring.js). Wins and points come from
+// league_standings, written by applyStandingsForCompletedNight(); rounds, games and head-to-head are worked out here from the same completed
 // nights' scores. Teams with no completed nights yet don't appear.
 app.get('/hall/leagues/:id/standings', requireAuth, requireHallAuth, async (req, res) => {
   const { id } = req.params;
   try {
     const leagueCheck = await pool.query(
-      `SELECT id, win_condition, tiebreaker_order, config FROM leagues WHERE id = $1 AND poolhall_id = $2`, [id, req.hallId]
+      `SELECT id, win_condition, config FROM leagues WHERE id = $1 AND poolhall_id = $2`, [id, req.hallId]
     );
     if (leagueCheck.rows.length === 0) return res.status(404).json({ error: 'League not found' });
 
