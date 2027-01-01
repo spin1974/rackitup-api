@@ -44,9 +44,14 @@ test('standings: season totals by default, matches won first if chosen; the old 
   assert.deepEqual(standingsOrder({ win_condition: 'rounds_won', config: { standings_rank_by: 'matches' } }), ['wins', 'rounds', 'points', 'games', 'head_to_head']);
   assert.deepEqual(standingsOrder({ config: { match_winner_order: ['games', 'points', 'rounds'], standings_rank_by: 'junk' } }), ['games', 'points', 'rounds', 'wins', 'head_to_head']);
 });
+const side = (rounds, points, games) => ({ rounds, points, games });
 test('hall spreadsheet: 18 rounds / 1453 points ranks above 17 / 1554, whatever the match wins', () => {
-  const t = [{ team_id: 1, team_name: 'FELT UP', wins: 4, total_points_for: 1554 }, { team_id: 2, team_name: 'NO TABLE CHALK', wins: 3, total_points_for: 1453 }];
-  const m = [{ home_team_id: 1, away_team_id: 2, result: { home: { rounds: 17, games: 90 }, away: { rounds: 18, games: 88 }, winner: 'away' } }];
+  const t = [{ team_id: 1, team_name: 'FELT UP' }, { team_id: 2, team_name: 'NO TABLE CHALK' }];
+  const m = [
+    { home_team_id: 1, away_team_id: 2, result: { home: side(9, 800, 45), away: side(8, 700, 44), winner: 'home' } },
+    { home_team_id: 1, away_team_id: 2, result: { home: side(8, 754, 45), away: side(7, 740, 44), winner: 'home' } },
+    { home_team_id: 1, away_team_id: 2, result: { home: side(0, 0, 0), away: side(3, 13, 0), winner: 'away' } }
+  ];
   assert.deepEqual(rankTeams(standingsOrder({ win_condition: 'rounds_won' }), t, m).map(x => x.team_id), [2, 1]);
   assert.deepEqual(rankTeams(standingsOrder({ win_condition: 'rounds_won', config: { standings_rank_by: 'matches' } }), t, m).map(x => x.team_id), [1, 2]);
 });
@@ -68,20 +73,25 @@ test('saving from an older page that only knows win_condition', () => {
   assert.deepEqual([n.match, n.win_condition], [['games', 'rounds', 'points'], 'games_won']);
 });
 
-const T = (team_id, wins, total_points_for) => ({ team_id, team_name: 'T' + team_id, wins, total_points_for });
-const M = (home_team_id, away_team_id, hr, ar) => ({ home_team_id, away_team_id, result: { home: { rounds: hr, games: hr * 3 }, away: { rounds: ar, games: ar * 3 }, winner: hr > ar ? 'home' : ar > hr ? 'away' : null } });
+const T = team_id => ({ team_id, team_name: 'T' + team_id });
+const M = (home_team_id, away_team_id, hr, ar, hp = 0, ap = 0) => ({ home_team_id, away_team_id, result: { home: side(hr, hp, hr * 3), away: side(ar, ap, ar * 3), winner: hr > ar ? 'home' : ar > hr ? 'away' : null } });
 const ranked = (o, t, m) => rankTeams(o, t, m).map(x => [x.team_id, x.rank]);
 test('ranking follows the order given', () => {
-  const t = [T(1, 2, 500), T(2, 2, 520), T(3, 1, 600)], m = [M(1, 2, 5, 1), M(3, 1, 2, 4), M(2, 3, 4, 2)];
+  // wins 2 / 1 / 0, rounds 9 / 5 / 4, points 500 / 520 / 600
+  const t = [T(1), T(2), T(3)], m = [M(1, 2, 5, 1, 250, 260), M(3, 1, 2, 4, 300, 250), M(2, 3, 4, 2, 260, 300)];
   assert.deepEqual(ranked(['wins', 'rounds', 'points', 'head_to_head'], t, m), [[1, 1], [2, 2], [3, 3]]);
-  assert.deepEqual(ranked(['wins', 'points', 'rounds', 'head_to_head'], t, m), [[2, 1], [1, 2], [3, 3]]);
   assert.deepEqual(ranked(['points', 'wins', 'rounds', 'head_to_head'], t, m), [[3, 1], [2, 2], [1, 3]]);
   assert.deepEqual(rankTeams(['wins'], t, m).map(x => [x.rounds_won, x.games_won]), [[9, 27], [5, 15], [4, 12]]);
 });
-test('head-to-head counts only matches between the level teams', () => {
-  const t = [T(1, 2, 0), T(2, 2, 0), T(3, 0, 0)], m = [M(2, 1, 4, 2), M(1, 3, 6, 0), M(1, 3, 6, 0)];
-  assert.deepEqual(ranked(['wins', 'head_to_head'], t, m), [[2, 1], [1, 2], [3, 3]]);
+test('won, lost, tied and points are counted from the matches; a team that has not played is left out', () => {
+  const r = rankTeams(['wins'], [T(1), T(2), T(3)], [M(1, 2, 3, 3, 255, 255), M(2, 1, 4, 2, 274, 236)]);
+  assert.deepEqual(r.map(x => [x.team_id, x.wins, x.losses, x.ties, x.total_points_for, x.total_points_against]), [[2, 1, 0, 1, 529, 491], [1, 0, 1, 1, 491, 529]]);
 });
-test('level on everything shares a rank', () => {
-  assert.deepEqual(ranked(['wins', 'points'], [T(2, 1, 9), T(1, 1, 9), T(3, 0, 0)], []), [[1, 1], [2, 1], [3, 3]]);
+test('head-to-head counts only matches between the level teams', () => {
+  const t = [T(1), T(2), T(3), T(4)], m = [M(2, 1, 4, 2), M(1, 3, 6, 0), M(1, 4, 6, 0), M(2, 3, 6, 0), M(4, 2, 6, 0)];
+  // 1 and 2 both have 2 wins; 2 beat 1
+  assert.deepEqual(ranked(['wins', 'head_to_head'], t, m).slice(0, 2), [[2, 1], [1, 2]]);
+});
+test('level on everything shares a rank, listed by name', () => {
+  assert.deepEqual(ranked(['wins', 'points'], [T(2), T(1), T(3), T(4)], [M(2, 3, 2, 1, 9, 0), M(1, 4, 2, 1, 9, 0)]), [[1, 1], [2, 1], [3, 3], [4, 3]]);
 });

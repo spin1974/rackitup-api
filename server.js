@@ -119,6 +119,7 @@ const { requireAuth, requireSiteAdmin, requireHallAuth, requireHallAdmin } = req
 // Moved to lib/audit.js (2026-10-10) — see that file for the SAVEPOINT hardening notes.
 const { logEventAudit } = require('./lib/audit');
 const { matchWinnerOrder, standingsOrder, standingsRankBy, nextScoring, matchResult, rankTeams } = require('./lib/league-scoring'); // 2026-12-29 — League match winner + standings ranking
+const { syncFeeStints } = require('./lib/league-fees'); // 2027-01-01 — call after any roster or role change in a league
 
 // ── Health check ──────────────────────────────────────────────────────────────
 app.get('/health', (req, res) => {
@@ -1000,6 +1001,7 @@ app.put('/hall/event-tags/:id', requireAuth, requireHallAdmin, async (req, res) 
 // Chip Tournament routes (hall admin + public) live in routes/chip.js (extracted 2026-10-10).
 app.use(require('./routes/chip'));
 app.use(require('./routes/league-admin'));   // 2026-10-12 — DELETE /hall/leagues/:id (any status, password-confirmed) + delete-preview
+app.use(require('./routes/league-fees'));     // 2027-01-01 — league fees: settings, phone night sheet, payments, statements. Needs 2027-01-01_league_fees.sql
 app.use(require('./routes/digitalpool'));     // 2026-10-23 — read-only proxy for DigitalPool.com public tournament data (hall TV board)
 app.use(require('./routes/knockout'));        // 2026-12-03 — Knockout (single / double elimination): hall admin + public bracket page. Needs migrations/2026-11-29_knockout.sql
 // 2026-12-13 — Player Swap: replace a wrongly entered player in any module. Try League / Round Robin stats functions
@@ -3046,6 +3048,11 @@ app.put('/hall/leagues/:id', requireAuth, requireHallAdmin, async (req, res) => 
     const configToSave = (config || win_condition)
       ? { ...(config || stored.config || {}), match_winner_order: scoring.match, standings_rank_by: scoring.rank_by }
       : null;
+    // Fees are only ever changed by PUT /hall/leagues/:id/fees, which checks and locks them. Keep what is stored.
+    if (configToSave) {
+      delete configToSave.fees;
+      if (stored.config && stored.config.fees) configToSave.fees = stored.config.fees;
+    }
 
     const result = await pool.query(
       `UPDATE leagues SET
@@ -3343,6 +3350,7 @@ app.post('/hall/leagues/:id/teams/:teamId/players', requireAuth, requireHallAdmi
         return res.status(409).json({ error: 'Player already on this team' });
       }
       insertedPlayer = result.rows[0];
+      await syncFeeStints(client, id);
       await client.query('COMMIT');
     } catch (err) {
       await client.query('ROLLBACK');
@@ -3379,6 +3387,7 @@ app.delete('/hall/leagues/:id/teams/:teamId/players/:playerId', requireAuth, req
       [teamId, playerId]
     );
     if (result.rows.length === 0) return res.status(404).json({ error: 'Player not on this team' });
+    await syncFeeStints(pool, id);
     res.json({ removed: true, player: result.rows[0] });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -3540,6 +3549,7 @@ app.put('/hall/leagues/:id/teams/:teamId/players/reorder', requireAuth, requireH
     try {
       await client.query('BEGIN');
       await applyRosterOrder(client, teamId, player_ids, playersPerTeam, assignCaptain, id);
+      await syncFeeStints(client, id);
       await client.query('COMMIT');
     } catch (err) {
       await client.query('ROLLBACK');
@@ -3599,6 +3609,7 @@ app.put('/hall/leagues/:id/teams/:teamId/players/:playerId/captain', requireAuth
     try {
       await client.query('BEGIN');
       await applyRosterOrder(client, teamId, reordered, playersPerTeam, true, id);
+      await syncFeeStints(client, id);
       await client.query('COMMIT');
     } catch (err) {
       await client.query('ROLLBACK');
@@ -6097,6 +6108,7 @@ app.post('/hall/leagues/:id/activate', requireAuth, requireHallAdmin, async (req
        WHERE id = $1 RETURNING *`,
       [id]
     );
+    await syncFeeStints(client, id);
 
     await client.query('COMMIT');
 
@@ -6389,12 +6401,12 @@ app.get('/hall/leagues/:id/matchups/:matchupId', requireAuth, requireHallAuth, a
   }
 });
 
-// GET /hall/leagues/:id/standings — current cumulative standings, one row per
-// team (each team's latest league_standings row by week_number), ranked by
-// season totals or matches won, whichever the league is set to
-// (standingsOrder in lib/league-scoring.js). Wins and points come from
-// league_standings, written by applyStandingsForCompletedNight(); rounds, games and head-to-head are worked out here from the same completed
-// nights' scores. Teams with no completed nights yet don't appear.
+// GET /hall/leagues/:id/standings — one row per team that has played a completed
+// night, ranked by season totals or matches won, whichever the league is set to
+// (standingsOrder in lib/league-scoring.js). 2027-01-01: everything is counted
+// from the current scores of completed nights on each read, so a corrected score
+// from any week shows straight away. Nothing is stored (league_standings is no
+// longer written or read: its running totals went stale after a correction).
 app.get('/hall/leagues/:id/standings', requireAuth, requireHallAuth, async (req, res) => {
   const { id } = req.params;
   try {
@@ -6403,19 +6415,7 @@ app.get('/hall/leagues/:id/standings', requireAuth, requireHallAuth, async (req,
     );
     if (leagueCheck.rows.length === 0) return res.status(404).json({ error: 'League not found' });
 
-    const result = await pool.query(
-      `SELECT s.*, t.name AS team_name
-         FROM league_standings s
-         JOIN teams t ON t.id = s.team_id
-         JOIN (
-           SELECT team_id, MAX(week_number) AS max_week
-             FROM league_standings
-            WHERE league_id = $1
-            GROUP BY team_id
-         ) latest ON latest.team_id = s.team_id AND latest.max_week = s.week_number
-        WHERE s.league_id = $1`,
-      [id]
-    );
+    const teams = await pool.query(`SELECT id AS team_id, name AS team_name FROM teams WHERE league_id = $1`, [id]);
     const scores = await pool.query(
       `SELECT lm.id AS matchup_id, lm.home_team_id, lm.away_team_id,
               lmr.round_number, lmr.home_score, lmr.away_score
@@ -6440,7 +6440,7 @@ app.get('/hall/leagues/:id/standings', requireAuth, requireHallAuth, async (req,
     }));
     const order = standingsOrder(league);
     res.json({
-      standings: rankTeams(order, result.rows, matches),
+      standings: rankTeams(order, teams.rows, matches),
       standings_order: order,
       win_condition: league.win_condition
     });
@@ -6450,8 +6450,12 @@ app.get('/hall/leagues/:id/standings', requireAuth, requireHallAuth, async (req,
   }
 });
 
-// GET /hall/leagues/:id/player-stats — running totals per player
-// (player_league_stats), ordered by win percentage then total points.
+// GET /hall/leagues/:id/player-stats — season totals per player, ordered by win
+// percentage then total points. 2027-01-01: counted on each read from the same
+// completed nights as the standings, so the two always agree (a half-entered
+// night used to leak in here). player_league_stats is no longer written or read.
+// games_played / games_won are single games, a plain win or loss whatever the
+// league's Match Winner Order.
 app.get('/hall/leagues/:id/player-stats', requireAuth, requireHallAuth, async (req, res) => {
   const { id } = req.params;
   try {
@@ -6461,11 +6465,22 @@ app.get('/hall/leagues/:id/player-stats', requireAuth, requireHallAuth, async (r
     if (leagueCheck.rows.length === 0) return res.status(404).json({ error: 'League not found' });
 
     const result = await pool.query(
-      `SELECT ps.*, p.first_name, p.last_name
-         FROM player_league_stats ps
-         JOIN player p ON p.player_id = ps.player_id
-        WHERE ps.league_id = $1
-        ORDER BY ps.win_percentage DESC, ps.total_points DESC`,
+      `SELECT g.player_id, p.first_name, p.last_name,
+              COUNT(*)::int                                             AS games_played,
+              COUNT(*) FILTER (WHERE g.mine > g.theirs)::int            AS games_won,
+              SUM(g.mine)::int                                          AS total_points,
+              ROUND(100.0 * COUNT(*) FILTER (WHERE g.mine > g.theirs) / COUNT(*), 2) AS win_percentage,
+              ROUND(AVG(g.mine), 2)                                     AS avg_points_per_game
+         FROM league_matchup_results lmr
+         JOIN league_matchups lm ON lm.id = lmr.league_matchup_id
+         JOIN league_nights n ON n.id = lm.league_night_id
+        CROSS JOIN LATERAL (VALUES (lmr.home_player_id, lmr.home_score, lmr.away_score),
+                                   (lmr.away_player_id, lmr.away_score, lmr.home_score)) AS g(player_id, mine, theirs)
+         JOIN player p ON p.player_id = g.player_id
+        WHERE lm.league_id = $1 AND lm.is_bye = false AND lmr.is_current = true
+          AND n.status = 'completed'
+        GROUP BY g.player_id, p.first_name, p.last_name
+        ORDER BY win_percentage DESC, total_points DESC`,
       [id]
     );
     res.json({ player_stats: result.rows });
@@ -6474,161 +6489,6 @@ app.get('/hall/leagues/:id/player-stats', requireAuth, requireHallAuth, async (r
     res.status(500).json({ error: err.message });
   }
 });
-
-// ── Team Standings / Player Stats — written automatically when a night auto-completes ──
-// Chris's decisions (2026-07-12): write a new CUMULATIVE league_standings row
-// per team the instant a night auto-completes (not a per-week-only snapshot,
-// and not a manual recompute step).
-// 2026-12-29: who won a match now comes from lib/league-scoring.js. The
-// league's Match Winner Order decides (config.match_winner_order): the first
-// item that isn't level. Before this, 'rounds_won' counted individual games, so a 6-round
-// night could finish 15-15 and give neither team a win. Only a match level on
-// all of them is a tie now: no win or loss for either team, points still count.
-
-// Writes one cumulative league_standings row for a team for this week,
-// built from whatever their most recent prior row was (any earlier
-// week_number for this team), plus this night's delta. ON CONFLICT guards
-// against a genuine double-call for the same (league,team,week) rather than
-// erroring or silently doubling the totals.
-async function upsertCumulativeStanding(client, leagueId, teamId, weekNumber, won, lost, pointsFor, pointsAgainst) {
-  const priorRes = await client.query(
-    `SELECT wins, losses, total_points_for, total_points_against
-       FROM league_standings
-      WHERE league_id = $1 AND team_id = $2 AND week_number < $3
-      ORDER BY week_number DESC LIMIT 1`,
-    [leagueId, teamId, weekNumber]
-  );
-  const prior = priorRes.rows[0] || { wins: 0, losses: 0, total_points_for: 0, total_points_against: 0 };
-
-  const newWins    = prior.wins    + (won ? 1 : 0);
-  const newLosses  = prior.losses  + (lost ? 1 : 0);
-  const newFor     = prior.total_points_for     + pointsFor;
-  const newAgainst = prior.total_points_against + pointsAgainst;
-
-  await client.query(
-    `INSERT INTO league_standings
-       (league_id, team_id, week_number, wins, losses, total_points_for, total_points_against, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
-     ON CONFLICT (league_id, team_id, week_number) DO UPDATE SET
-       wins = $4, losses = $5, total_points_for = $6, total_points_against = $7, updated_at = NOW()`,
-    [leagueId, teamId, weekNumber, newWins, newLosses, newFor, newAgainst]
-  );
-}
-
-// Writes/updates one player_league_stats row — running totals, no week
-// dimension (matches the table's existing shape).
-//
-// v0.2.x (2026-07-14): rewritten from an incremental "add onto whatever's
-// already there" pattern to a full recompute FROM league_matchup_results
-// every time it's called. This is the fix for a real gap Chris hit: editing
-// a score on a matchup whose night was ALREADY completed saved the
-// corrected result row fine (append-only, superseded correctly), but the
-// old incremental version had no way to "undo" the stale prior addition
-// without double-counting if simply re-run. A full recompute has no such
-// problem — it's idempotent no matter how many times or when it's called,
-// which is what makes it safe to trigger again from a later correction (see
-// the POST /results handler below), not just from the one-time night
-// auto-complete transition. "games_played"/"games_won" here are individual
-// round wins/losses — always a plain win/loss regardless of the league's
-// win_condition, which only governs how the NIGHT's team winner is derived.
-async function recomputePlayerStat(client, leagueId, playerId) {
-  const aggRes = await client.query(
-    `SELECT
-       COUNT(*)::int AS games_played,
-       COUNT(*) FILTER (
-         WHERE (lmr.home_player_id = $2 AND lmr.home_score > lmr.away_score)
-            OR (lmr.away_player_id = $2 AND lmr.away_score > lmr.home_score)
-       )::int AS games_won,
-       COALESCE(SUM(CASE WHEN lmr.home_player_id = $2 THEN lmr.home_score ELSE lmr.away_score END), 0)::int AS total_points
-     FROM league_matchup_results lmr
-     JOIN league_matchups lm ON lm.id = lmr.league_matchup_id
-     WHERE lm.league_id = $1 AND lmr.is_current = true
-       AND (lmr.home_player_id = $2 OR lmr.away_player_id = $2)`,
-    [leagueId, playerId]
-  );
-  const { games_played: gamesPlayed, games_won: gamesWon, total_points: totalPoints } = aggRes.rows[0];
-  const winPct = gamesPlayed > 0 ? (gamesWon / gamesPlayed) * 100 : 0;
-  const avgPts = gamesPlayed > 0 ? totalPoints / gamesPlayed : 0;
-
-  await client.query(
-    `INSERT INTO player_league_stats
-       (league_id, player_id, games_played, games_won, total_points, win_percentage, avg_points_per_game, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
-     ON CONFLICT (league_id, player_id) DO UPDATE SET
-       games_played = $3, games_won = $4, total_points = $5,
-       win_percentage = $6, avg_points_per_game = $7, updated_at = NOW()`,
-    [leagueId, playerId, gamesPlayed, gamesWon, totalPoints, winPct.toFixed(2), avgPts.toFixed(2)]
-  );
-}
-
-// Called when a night first transitions to 'completed' (from PUT
-// /matchups/:matchupId), AND again any time a score is CORRECTED on a
-// matchup whose night is already completed (from POST /results — see
-// 2026-07-14 fix). Safe to call repeatedly for the same night: both the
-// standings write (upsertCumulativeStanding, recomputes each team's week-N
-// row from prior weeks + this night's freshly-computed delta) and the
-// player-stats write (recomputePlayerStat, full aggregate from
-// league_matchup_results) fully recompute rather than incrementally add, so
-// re-running never double-counts. Computes each non-bye matchup's result and
-// writes both the team-level standings row and every involved player's stat
-// row, all in one transaction so a partial failure doesn't leave standings
-// and player stats disagreeing with each other.
-async function applyStandingsForCompletedNight(leagueId, nightId) {
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-
-    const leagueRes = await client.query(`SELECT win_condition, config FROM leagues WHERE id = $1`, [leagueId]);
-    const winnerOrder = matchWinnerOrder(leagueRes.rows[0]);
-
-    const nightRes = await client.query(`SELECT night_number FROM league_nights WHERE id = $1`, [nightId]);
-    const weekNumber = nightRes.rows[0].night_number;
-
-    const matchupsRes = await client.query(
-      `SELECT id, home_team_id, away_team_id FROM league_matchups
-        WHERE league_night_id = $1 AND is_bye = false`,
-      [nightId]
-    );
-
-    for (const m of matchupsRes.rows) {
-      const resultsRes = await client.query(
-        `SELECT round_number, home_player_id, away_player_id, home_score, away_score
-           FROM league_matchup_results
-          WHERE league_matchup_id = $1 AND is_current = true`,
-        [m.id]
-      );
-      const results = resultsRes.rows;
-      if (results.length === 0) continue; // nothing recorded for this matchup — defensive, shouldn't happen if it was actually marked completed
-
-      const { home, away, winner } = matchResult(winnerOrder, results);
-
-      await upsertCumulativeStanding(
-        client, leagueId, m.home_team_id, weekNumber,
-        winner === 'home', winner === 'away', home.points, away.points
-      );
-      await upsertCumulativeStanding(
-        client, leagueId, m.away_team_id, weekNumber,
-        winner === 'away', winner === 'home', away.points, home.points
-      );
-
-      for (const r of results) {
-        await recomputePlayerStat(client, leagueId, r.home_player_id);
-        await recomputePlayerStat(client, leagueId, r.away_player_id);
-      }
-    }
-
-    await client.query('COMMIT');
-  } catch (err) {
-    await client.query('ROLLBACK');
-    console.error('[STANDINGS AUTO-WRITE ERROR]', err);
-    // Intentionally swallowed — the matchup/night status update itself already
-    // succeeded and has already been returned to the client by the time this
-    // runs; a standings-write failure shouldn't turn a successful "mark
-    // complete" action into an error response. Logged for follow-up instead.
-  } finally {
-    client.release();
-  }
-}
 
 // PUT /hall/leagues/:id/matchups/:matchupId — update matchup status
 app.put('/hall/leagues/:id/matchups/:matchupId', requireAuth, requireHallAdmin, async (req, res) => {
@@ -6660,11 +6520,9 @@ app.put('/hall/leagues/:id/matchups/:matchupId', requireAuth, requireHallAdmin, 
     // does that today, so not handling it avoids solving a problem that
     // doesn't exist yet.
     //
-    // The RETURNING id on the night UPDATE is load-bearing: without it, a
-    // second PUT against an already-completed matchup (e.g. an accidental
-    // double-click, or a retried request) would re-satisfy "remaining === 0"
-    // and fire nightAutoCompleted a second time, double-writing standings for
-    // the same week. Only an ACTUAL scheduled→completed transition counts.
+    // RETURNING id: night_auto_completed is only true on the actual change to
+    // completed, not on a repeated PUT. Standings and player stats count
+    // completed nights on read, so nothing else has to run here.
     let nightAutoCompleted = false;
     if (matchup.status === 'completed' && matchup.league_night_id) {
       const remaining = await pool.query(
@@ -6689,7 +6547,6 @@ app.put('/hall/leagues/:id/matchups/:matchupId', requireAuth, requireHallAdmin, 
         );
         if (nightUpdateRes.rows.length > 0) {
           nightAutoCompleted = true;
-          await applyStandingsForCompletedNight(id, matchup.league_night_id);
         }
       }
     }
@@ -6708,10 +6565,7 @@ app.put('/hall/leagues/:id/matchups/:matchupId', requireAuth, requireHallAdmin, 
 // admin-only entry (entry_role always 'admin' here) — the home_captain/
 // away_captain roles and real dispute detection are Phase 3 territory, but
 // the table shape already supports it without a schema change.
-// 2026-07-14: if this matchup's night is already 'completed' (a correction
-// after the fact, not the original entry), also re-runs
-// applyStandingsForCompletedNight() so Team Standings/Player Stats pick up
-// the change — see that function's comment for why re-running it is safe.
+// Corrections need nothing extra: standings and player stats are counted on read.
 app.post('/hall/leagues/:id/matchups/:matchupId/results', requireAuth, requireHallAdmin, async (req, res) => {
   const { id, matchupId } = req.params;
   const { round_number, home_player_id, away_player_id, home_score, away_score } = req.body;
@@ -6724,19 +6578,17 @@ app.post('/hall/leagues/:id/matchups/:matchupId/results', requireAuth, requireHa
   }
 
   const client = await pool.connect();
-  let leagueNightId = null;
   try {
     await client.query('BEGIN');
 
     const matchupCheck = await client.query(
-      `SELECT id, league_night_id FROM league_matchups WHERE id = $1 AND league_id = $2 AND poolhall_id = $3`,
+      `SELECT id FROM league_matchups WHERE id = $1 AND league_id = $2 AND poolhall_id = $3`,
       [matchupId, id, req.hallId]
     );
     if (matchupCheck.rows.length === 0) {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'Matchup not found' });
     }
-    leagueNightId = matchupCheck.rows[0].league_night_id;
 
     // Supersede any existing current row for this exact round/pairing
     const priorRes = await client.query(
@@ -6766,27 +6618,7 @@ app.post('/hall/leagues/:id/matchups/:matchupId/results', requireAuth, requireHa
 
     await client.query('COMMIT');
 
-    // v0.2.x (2026-07-14): if this matchup's night was ALREADY completed
-    // before this submission — i.e. this is a CORRECTION to a score entered
-    // after the night auto-completed, not the initial entry — re-run the
-    // standings/player-stats write for that night so the correction actually
-    // propagates. Before this fix, a correction saved fine (append-only,
-    // superseded correctly) but Team Standings/Player Stats silently went
-    // stale, since applyStandingsForCompletedNight() only ever fired once,
-    // at the scheduled→completed transition. Safe to call again now that
-    // both writers fully recompute rather than incrementally add (see their
-    // comments). Checked and run AFTER commit, outside the main transaction
-    // — same pattern the PUT /matchups/:matchupId auto-complete path uses.
-    let standingsRecomputed = false;
-    if (leagueNightId) {
-      const nightCheck = await pool.query(`SELECT status FROM league_nights WHERE id = $1`, [leagueNightId]);
-      if (nightCheck.rows[0] && nightCheck.rows[0].status === 'completed') {
-        standingsRecomputed = true;
-        await applyStandingsForCompletedNight(id, leagueNightId);
-      }
-    }
-
-    res.json({ result: newRow, superseded_prior: priorRes.rows.length > 0, standings_recomputed: standingsRecomputed });
+    res.json({ result: newRow, superseded_prior: priorRes.rows.length > 0 });
   } catch (err) {
     await client.query('ROLLBACK');
     console.error('[LEAGUE MATCHUP RESULT POST ERROR]', err);

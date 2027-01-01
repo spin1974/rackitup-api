@@ -45,4 +45,15 @@ function requireHallAdmin(req, res, next) {
   next();
 }
 
-module.exports = { requireAuth, requireSiteAdmin, requireHallAuth, requireHallAdmin };
+// ── Middleware: hall_admin, or fee_collector (bar staff who take league fees) ─
+// fee_collector is refused by every other guard in this file, so these routes are all it can reach.
+function requireFeeStaff(req, res, next) {
+  const role = req.user.role_name;
+  if (role !== 'hall_admin' && role !== 'fee_collector') {
+    return res.status(403).json({ error: 'Access denied' });
+  }
+  req.hallId = req.user.poolhall_id;
+  next();
+}
+
+module.exports = { requireAuth, requireSiteAdmin, requireHallAuth, requireHallAdmin, requireFeeStaff };

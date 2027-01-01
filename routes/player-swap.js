@@ -1,5 +1,6 @@
 // routes/player-swap.js — Player Swap: replace a wrongly entered player in an event, for any module that supports it.
-// v0.2.0 · buildStamp 2026-12-13
+// v0.2.1 · buildStamp 2027-01-01
+// v0.2.1: League Format also moves the player's fees: payments, billed roster spots and the pro bono flag.
 // v0.2.0: Try League, Round Robin, Chip Tournament and League Format added (Knockout's handler stays in routes/knockout.js).
 //         Every player row gains `group_label` (tier / group / team) so the page can group the list the same way for all modules.
 // v0.1.0: Knockout only.
@@ -469,10 +470,20 @@ const league = {
       `UPDATE player_league_stats SET player_id = $3, updated_at = NOW() WHERE league_id = $1 AND player_id = $2`,
       [eventId, fromId, toId]
     );
+    // Fees follow the player: what was paid and owed was for this roster spot.
+    const payments = await relabel(client, 'league_payments', ['player_id'], 'league_id = $3', [eventId], fromId, toId);
+    await relabel(client, 'league_fee_stints', ['player_id'], 'league_id = $3', [eventId], fromId, toId);
+    await client.query(
+      `UPDATE leagues SET config = jsonb_set(config, '{fees,pro_bono_player_ids}', (
+         SELECT COALESCE(jsonb_agg(CASE WHEN e = to_jsonb($2::int) THEN to_jsonb($3::int) ELSE e END), '[]'::jsonb)
+           FROM jsonb_array_elements(config->'fees'->'pro_bono_player_ids') e))
+        WHERE id = $1 AND config->'fees'->'pro_bono_player_ids' @> to_jsonb($2::int)`,
+      [eventId, fromId, toId]
+    );
     const ev = { name: [l.name, l.season_label].filter(Boolean).join(' — '), status: l.status };
     const summary = summaryOf(eventId, ev, from, to, {
       roster_rows: roster, results_updated: results, subs_updated: subs, captains_updated: captains,
-      rating_snapshots_updated: snaps.rowCount, stats_moved: stats.rowCount > 0
+      rating_snapshots_updated: snaps.rowCount, stats_moved: stats.rowCount > 0, payments_moved: payments
     });
     await audit(client, req, 'league', eventId, l, summary);
     return summary;

@@ -74,6 +74,7 @@ async function leagueImpact(db, leagueId) {
           WHERE m.league_id = $1)                                                                           AS score_rows,
        (SELECT COUNT(*) FROM league_standings WHERE league_id = $1)                                         AS standings_rows,
        (SELECT COUNT(*) FROM player_league_stats WHERE league_id = $1)                                      AS player_stat_rows,
+       (SELECT COUNT(*) FROM league_payments WHERE league_id = $1 AND voided_at IS NULL)                    AS fee_payments,
        (SELECT COUNT(*) FROM league_matchup_drafts WHERE league_id = $1)                                    AS schedule_draft_rows`,
     [leagueId]
   );
