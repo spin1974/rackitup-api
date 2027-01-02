@@ -1,5 +1,6 @@
 // routes/league-fees.js — League fees: settings, the phone night sheet, recording and voiding payments, statements, season summary.
-// v0.3.0 · buildStamp 2027-01-01
+// v0.3.1 · buildStamp 2027-01-01
+// v0.3.1: owingFor() for routes/league-templates.js (who still owes from a past league).
 // v0.3.0: one payment can be split between players, each with its own note ("Paid by ..."). Night sheet has season_left_cents.
 // v0.2.0: the summary says who is behind (nights before today), by how many weeks and since when.
 // Mounted from server.js. Needs 2027-01-01_league_fees.sql (league_payments, league_fee_stints, the fee_collector role).
@@ -384,4 +385,18 @@ router.post('/hall/leagues/:id/fees/void', requireAuth, requireFeeStaff, route(a
   } finally { client.release(); }
 }));
 
+// Who still owes from a league, and who was pro bono, for bringing its teams forward. Empty if it never collected fees.
+async function owingFor(league) {
+  const fees = readFees(league.config);
+  if (!fees.enabled || league.status === 'draft') return { owing: [], pro_bono: [] };
+  const books = await loadBooks(pool, { ...league, fees });
+  const today = hallToday();
+  return {
+    owing: books.people.map(p => ({ name: p.name, team_name: p.team_name, owing_cents: playerAccount(books.chargesOf(p.player_id), books.entriesOf(p.player_id), today).balance_cents }))
+      .filter(p => p.owing_cents > 0).sort((a, b) => b.owing_cents - a.owing_cents),
+    pro_bono: books.people.filter(p => p.pro_bono).map(p => p.name)
+  };
+}
+
 module.exports = router;
+module.exports.owingFor = owingFor;
