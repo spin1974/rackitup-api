@@ -6425,7 +6425,7 @@ app.get('/hall/leagues/:id/standings', requireAuth, requireHallAuth, async (req,
     const teams = await pool.query(`SELECT id AS team_id, name AS team_name FROM teams WHERE league_id = $1`, [id]);
     const scores = await pool.query(
       `SELECT lm.id AS matchup_id, lm.home_team_id, lm.away_team_id,
-              lmr.round_number, lmr.home_score, lmr.away_score
+              lmr.round_number, lmr.home_score, lmr.away_score, lmr.is_ero
          FROM league_matchup_results lmr
          JOIN league_matchups lm ON lm.id = lmr.league_matchup_id
          JOIN league_nights n ON n.id = lm.league_night_id
@@ -6476,6 +6476,7 @@ app.get('/hall/leagues/:id/player-stats', requireAuth, requireHallAuth, async (r
               COUNT(*)::int                                             AS games_played,
               COUNT(*) FILTER (WHERE g.mine > g.theirs)::int            AS games_won,
               SUM(g.mine)::int                                          AS total_points,
+              COUNT(*) FILTER (WHERE lmr.is_ero AND g.mine > g.theirs)::int AS eros,
               ROUND(100.0 * COUNT(*) FILTER (WHERE g.mine > g.theirs) / COUNT(*), 2) AS win_percentage,
               ROUND(AVG(g.mine), 2)                                     AS avg_points_per_game
          FROM league_matchup_results lmr
@@ -6575,13 +6576,21 @@ app.put('/hall/leagues/:id/matchups/:matchupId', requireAuth, requireHallAdmin, 
 // Corrections need nothing extra: standings and player stats are counted on read.
 app.post('/hall/leagues/:id/matchups/:matchupId/results', requireAuth, requireHallAdmin, async (req, res) => {
   const { id, matchupId } = req.params;
-  const { round_number, home_player_id, away_player_id, home_score, away_score } = req.body;
+  const { round_number, home_player_id, away_player_id, home_score, away_score, is_ero } = req.body;
 
   if (!round_number || !home_player_id || !away_player_id) {
     return res.status(400).json({ error: 'round_number, home_player_id, and away_player_id are required' });
   }
   if (home_score == null || away_score == null) {
     return res.status(400).json({ error: 'home_score and away_score are required' });
+  }
+  // 2027-01-01: the page always checked this, the server now does too. 17 points a game: 0-7 loses, 10-17 wins.
+  const h = Number(home_score), a = Number(away_score);
+  if (!Number.isInteger(h) || !Number.isInteger(a) || h < 0 || a < 0 || h + a !== 17 || Math.max(h, a) < 10) {
+    return res.status(400).json({ error: 'Scores must be 0–7 and 10–17, adding up to 17' });
+  }
+  if (is_ero === true && Math.min(h, a) !== 0) {
+    return res.status(400).json({ error: 'Only a 17–0 game can be an ERO' });
   }
 
   const client = await pool.connect();
@@ -6599,20 +6608,24 @@ app.post('/hall/leagues/:id/matchups/:matchupId/results', requireAuth, requireHa
 
     // Supersede any existing current row for this exact round/pairing
     const priorRes = await client.query(
-      `SELECT id FROM league_matchup_results
+      `SELECT id, home_score, away_score, is_ero FROM league_matchup_results
         WHERE league_matchup_id = $1 AND round_number = $2
           AND home_player_id = $3 AND away_player_id = $4 AND is_current = true`,
       [matchupId, round_number, home_player_id, away_player_id]
     );
 
+    // A page that doesn't know about EROs leaves it out: keep the answer if the score hasn't changed.
+    const was = priorRes.rows[0];
+    const ero = is_ero === undefined ? !!(was && was.is_ero && was.home_score === h && was.away_score === a) : is_ero === true;
+
     const insertRes = await client.query(
       `INSERT INTO league_matchup_results
          (league_matchup_id, poolhall_id, round_number, home_player_id, away_player_id,
-          home_score, away_score, entry_role, entered_by_user_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, 'admin', $8)
+          home_score, away_score, entry_role, entered_by_user_id, is_ero)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 'admin', $8, $9)
        RETURNING *`,
       [matchupId, req.hallId, round_number, home_player_id, away_player_id,
-       home_score, away_score, req.user.user_id]
+       h, a, req.user.user_id, ero]
     );
     const newRow = insertRes.rows[0];
 

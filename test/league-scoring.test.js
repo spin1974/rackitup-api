@@ -24,9 +24,14 @@ test('the fallback follows the order too, not a fixed one', () => {
   // rounds 1-1; home has more points, away has more games
   const r = [[[17, 0], [7, 10], [7, 10]], [[7, 10], [7, 10], [7, 10]]];
   const m = matchResult(RPG, rows(r));
-  assert.deepEqual([m.home, m.away], [{ rounds: 1, points: 52, games: 1 }, { rounds: 1, points: 50, games: 5 }]);
+  assert.deepEqual([m.home, m.away], [{ rounds: 1, points: 52, games: 1, eros: 0 }, { rounds: 1, points: 50, games: 5, eros: 0 }]);
   assert.deepEqual(who(['rounds', 'points', 'games'], r), ['home', 'points']);
   assert.deepEqual(who(['rounds', 'games', 'points'], r), ['away', 'games']);
+});
+test('EROs go to the winner of the game and never decide the match', () => {
+  const r = rows([[[17, 0], [0, 17], [17, 0]], [[7, 10], [7, 10], [7, 10]]]); r[0].is_ero = true; r[1].is_ero = true;
+  const m = matchResult(RPG, r);
+  assert.deepEqual([m.home.eros, m.away.eros, m.decided_by], [1, 1, 'points']);
 });
 test('level on everything, and no results: no winner', () => {
   assert.deepEqual(who(RPG, [[[10, 7]], [[7, 10]]]), [null, null]);
