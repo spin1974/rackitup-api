@@ -6344,6 +6344,7 @@ app.put('/hall/leagues/:id/nights/:nightId', requireAuth, requireHallAdmin, asyn
 
 // GET /hall/leagues/:id/matchups/:matchupId — full detail for score entry:
 // matchup + both team rosters (active only) + current results (is_current=true)
+// + past_players: anyone with a score here who is no longer on either roster, so the page can name them
 // + acting captains + substitutions for this matchup.
 app.get('/hall/leagues/:id/matchups/:matchupId', requireAuth, requireHallAuth, async (req, res) => {
   const { id, matchupId } = req.params;
@@ -6380,6 +6381,11 @@ app.get('/hall/leagues/:id/matchups/:matchupId', requireAuth, requireHallAuth, a
         ORDER BY round_number ASC`,
       [matchupId]
     );
+    const onRoster = new Set(rosterRes.rows.map(r => r.player_id));
+    const gone = [...new Set(resultsRes.rows.flatMap(r => [r.home_player_id, r.away_player_id]))].filter(pid => !onRoster.has(pid));
+    const pastRes = gone.length
+      ? await pool.query(`SELECT player_id, first_name, last_name FROM player WHERE player_id = ANY($1::int[])`, [gone])
+      : { rows: [] };
 
     const captainsRes = await pool.query(
       `SELECT * FROM league_match_captains WHERE league_matchup_id = $1`,
@@ -6398,6 +6404,7 @@ app.get('/hall/leagues/:id/matchups/:matchupId', requireAuth, requireHallAuth, a
       home_roster: homeRoster,
       away_roster: awayRoster,
       results: resultsRes.rows,
+      past_players: pastRes.rows,
       match_result: matchResult(matchWinnerOrder(leagueRes.rows[0]), resultsRes.rows),
       acting_captains: captainsRes.rows,
       substitutions: subsRes.rows
