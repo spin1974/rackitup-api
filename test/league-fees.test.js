@@ -18,8 +18,12 @@ const short = list => list.map(c => `${c.kind[0]}${c.night_number}:${c.amount}`)
 test('night 1 is $35, later nights $25, byes are free', () => {
   assert.equal(short(charge([s(1, 1)]).get(1)), 'a1:1000 n1:2500 n2:2500');
 });
-test('a team with a night 1 bye still pays the admin fee that night', () => {
-  assert.equal(short(charge([s(2, 3)]).get(2)), 'a1:1000 n2:2500 n3:2500');
+test('a team with a bye on night 1 pays the admin fee on its first night of play', () => {
+  const c = charge([s(2, 3)]).get(2);
+  assert.equal(short(c), 'a2:1000 n2:2500 n3:2500');
+  assert.equal(nightRow(c, [], 20, '2027-02-02').quick_cents, 3500); // so the Paid button includes it
+  assert.equal(playerAccount(c, [], '2027-02-01').balance_cents, 0);  // and nothing is owed for the bye
+  assert.equal(short(charge([s(2, 3, '2027-02-02')]).get(2)), 'n2:2500 n3:2500'); // joined after night 1: none
 });
 test('pro bono pays nothing and the hall puts in the prize portion', () => {
   const c = charge([s(3, 1)]).get(3);
