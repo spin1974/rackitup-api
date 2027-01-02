@@ -3259,7 +3259,7 @@ app.get('/hall/leagues/:id/teams/:teamId/players', requireAuth, requireHallAuth,
 });
 
 // ── POST /hall/leagues/:id/teams/:teamId/players ──────────────────────────────
-// Add a player to a team roster, appended to the end of the sort order.
+// Add a player to a team roster: into the first empty regular's place if there is one, otherwise at the end.
 // Role is derived from position vs. players_per_team — never auto-assigns 'captain':
 //   position < players_per_team  → 'regular'
 //   position >= players_per_team → 'sub'
@@ -3302,10 +3302,15 @@ app.post('/hall/leagues/:id/teams/:teamId/players', requireAuth, requireHallAdmi
       // COMMIT/ROLLBACK. Other teams are unaffected.
       await client.query('SELECT pg_advisory_xact_lock($1)', [+teamId]);
 
+      // 2027-01-01: an empty regular's place is filled first. Adding at the end made a replacement a sub (so never billed
+      // for fees) whenever a regular had been removed.
       const posResult = await client.query(
-        `SELECT COALESCE(MAX(sort_order), -1) + 1 AS next_pos
-         FROM team_players WHERE team_id = $1 AND left_date IS NULL`,
-        [teamId]
+        `SELECT COALESCE(
+           (SELECT MIN(spot) FROM generate_series(0, $2::int - 1) AS spot
+             WHERE spot NOT IN (SELECT sort_order FROM team_players WHERE team_id = $1 AND left_date IS NULL AND sort_order IS NOT NULL)),
+           (SELECT MAX(sort_order) + 1 FROM team_players WHERE team_id = $1 AND left_date IS NULL)
+         ) AS next_pos`,
+        [teamId, playersPerTeam]
       );
       const nextPos = +posResult.rows[0].next_pos;
       const derivedRole = nextPos < playersPerTeam ? 'regular' : 'sub';
@@ -3369,7 +3374,8 @@ app.post('/hall/leagues/:id/teams/:teamId/players', requireAuth, requireHallAdmi
 // ── DELETE /hall/leagues/:id/teams/:teamId/players/:playerId ──────────────────
 // Remove a player from a team. Sets left_date rather than hard deleting,
 // preserving the record for any matches already played. No auto-shift of
-// remaining sort_order positions — a gap is left until an admin reorders.
+// remaining sort_order positions — the gap is filled by the next player added,
+// or closed when an admin reorders.
 app.delete('/hall/leagues/:id/teams/:teamId/players/:playerId', requireAuth, requireHallAdmin, async (req, res) => {
   const { id, teamId, playerId } = req.params;
   try {
