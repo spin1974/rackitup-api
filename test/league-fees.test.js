@@ -66,6 +66,10 @@ test('the one-tap amount: what is left of tonight, never more than they owe', ()
   assert.deepEqual(q([pay(5000, 10)], 20, '2027-02-02'), [1000, 1000, 'owing']);  // paid part of tonight last week
   assert.deepEqual(q([pay(6000, 10)], 10, '2027-02-01'), [0, -2500, 'ahead']);
 });
+test('paid past the whole season shows below zero', () => {
+  const c = charge([s(1, 1)]).get(1); // $60 for the season
+  assert.equal(nightRow(c, [pay(6500)], 10, '2027-02-01').season_left_cents, -500);
+});
 test('behind: nights before today only, oldest settled first', () => {
   const c = charge([s(1, 1)]).get(1); // $35 on Feb 1, $25 on Feb 2
   const b = (e, d) => { const r = behind(c, e, d); return [r.behind_cents, r.weeks_behind, r.behind_since]; };

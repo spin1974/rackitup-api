@@ -1,5 +1,6 @@
 // routes/league-fees.js — League fees: settings, the phone night sheet, recording and voiding payments, statements, season summary.
-// v0.2.0 · buildStamp 2027-01-01
+// v0.3.0 · buildStamp 2027-01-01
+// v0.3.0: one payment can be split between players, each with its own note ("Paid by ..."). Night sheet has season_left_cents.
 // v0.2.0: the summary says who is behind (nights before today), by how many weeks and since when.
 // Mounted from server.js. Needs 2027-01-01_league_fees.sql (league_payments, league_fee_stints, the fee_collector role).
 // The maths is in lib/league-fees.js. Design: context_league_designs.md "League Payments (billing)".
@@ -283,7 +284,8 @@ router.get('/hall/leagues/:id/fees/summary', requireAuth, requireHallAdmin, rout
 }));
 
 // ── Record ────────────────────────────────────────────────────────────────────
-// { batch_id (uuid made by the page, one per tap), entry_type, paid_on, league_night_id, memo, entries: [{ player_id, amount_cents, seen_cents? }] }
+// { batch_id (uuid made by the page, one per tap), entry_type, paid_on, league_night_id, memo, entries: [{ player_id, amount_cents, seen_cents?, memo? }] }
+// An entry's own memo ("Paid by Jim") goes in front of the shared one.
 // The same batch_id sent again (double tap, retry on bad wifi) records nothing new.
 // seen_cents = what the page showed as already taken from that player for the night. If another phone got there first: 409 'changed'.
 router.post('/hall/leagues/:id/fees/payments', requireAuth, requireFeeStaff, route(async (req, res) => {
@@ -303,7 +305,7 @@ router.post('/hall/leagues/:id/fees/payments', requireAuth, requireFeeStaff, rou
   if (!list.length || list.length > 40) throw httpErr(400, 'Nothing to record');
   const entries = list.map(e => {
     if (!Number.isInteger(e.amount_cents) || e.amount_cents <= 0 || e.amount_cents > MAX_PAYMENT_CENTS) throw httpErr(400, 'Enter an amount above $0');
-    return { player_id: intId(e.player_id, 'player id'), amount_cents: e.amount_cents, seen: Number.isInteger(e.seen_cents) ? e.seen_cents : null };
+    return { player_id: intId(e.player_id, 'player id'), amount_cents: e.amount_cents, seen: Number.isInteger(e.seen_cents) ? e.seen_cents : null, memo: clip([clip(e.memo, 200), clip(b.memo, 200)].filter(Boolean).join(' · '), 200) };
   });
   if (new Set(entries.map(e => e.player_id)).size !== entries.length) throw httpErr(400, 'A player is listed twice');
 
@@ -345,7 +347,7 @@ router.post('/hall/leagues/:id/fees/payments', requireAuth, requireFeeStaff, rou
       await client.query(
         `INSERT INTO league_payments (league_id, poolhall_id, player_id, team_id, entry_type, amount_cents, paid_on, league_night_id, memo, batch_id, recorded_by_user_id)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-        [league.id, req.hallId, e.player_id, teamOf.get(e.player_id), type, e.amount_cents, paidOn, nightId, clip(b.memo, 200), b.batch_id, req.user.user_id]);
+        [league.id, req.hallId, e.player_id, teamOf.get(e.player_id), type, e.amount_cents, paidOn, nightId, e.memo, b.batch_id, req.user.user_id]);
     }
     await client.query('COMMIT');
     res.status(201).json({ batch_id: b.batch_id, recorded: entries.length });
