@@ -1,5 +1,6 @@
 // routes/league-fees.js — League fees: settings, the phone night sheet, recording and voiding payments, statements, season summary.
-// v0.1.0 · buildStamp 2027-01-01
+// v0.2.0 · buildStamp 2027-01-01
+// v0.2.0: the summary says who is behind (nights before today), by how many weeks and since when.
 // Mounted from server.js. Needs 2027-01-01_league_fees.sql (league_payments, league_fee_stints, the fee_collector role).
 // The maths is in lib/league-fees.js. Design: context_league_designs.md "League Payments (billing)".
 //
@@ -13,7 +14,7 @@ const express = require('express');
 const router  = express.Router();
 const pool = require('../db');
 const { requireAuth, requireHallAdmin, requireFeeStaff } = require('../middleware/auth');
-const { MAX_FEE_CENTS, hallToday, readFees, buildCharges, playerAccount, seasonTotals, nightRow } = require('../lib/league-fees');
+const { MAX_FEE_CENTS, hallToday, readFees, buildCharges, playerAccount, behind, seasonTotals, nightRow } = require('../lib/league-fees');
 
 const MAX_PAYMENT_CENTS = 1000000;
 const STAFF_UNDO_HOURS = 12;
@@ -274,7 +275,7 @@ router.get('/hall/leagues/:id/fees/summary', requireAuth, requireHallAdmin, rout
     players: books.people.map(p => {
       const { collected, extra_cents, ...a } = accounts.get(p.player_id);
       const live = books.entriesOf(p.player_id).filter(e => !e.voided_at && e.entry_type === 'payment');
-      return { ...p, ...a, last_paid_on: live.reduce((m, e) => (!m || e.paid_on > m ? e.paid_on : m), null) };
+      return { ...p, ...a, ...behind(books.chargesOf(p.player_id), books.entriesOf(p.player_id), today), last_paid_on: live.reduce((m, e) => (!m || e.paid_on > m ? e.paid_on : m), null) };
     }),
     nights: books.nights,
     entries: books.entries.map(e => ({ ...entryOut(req, e), player_id: e.player_id, name: nameOf.get(e.player_id).name, team_name: books.teamName.get(e.team_id) || null }))

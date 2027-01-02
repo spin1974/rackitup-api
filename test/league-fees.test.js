@@ -2,7 +2,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { readFees, buildCharges, playerAccount, seasonTotals, nightRow } = require('../lib/league-fees');
+const { readFees, buildCharges, playerAccount, behind, seasonTotals, nightRow } = require('../lib/league-fees');
 
 // The hall's own numbers: $10 green + $15 prize a night, $10 admin on night 1.
 const fees = { enabled: true, green_fee_cents: 1000, prize_cents: 1500, admin_fee_cents: 1000, pro_bono_player_ids: [3] };
@@ -65,6 +65,17 @@ test('the one-tap amount: what is left of tonight, never more than they owe', ()
   assert.deepEqual(q([pay(2500, 20)], 20, '2027-02-02'), [0, 3500, 'partial']);   // tonight done, last week still owed
   assert.deepEqual(q([pay(5000, 10)], 20, '2027-02-02'), [1000, 1000, 'owing']);  // paid part of tonight last week
   assert.deepEqual(q([pay(6000, 10)], 10, '2027-02-01'), [0, -2500, 'ahead']);
+});
+test('behind: nights before today only, oldest settled first', () => {
+  const c = charge([s(1, 1)]).get(1); // $35 on Feb 1, $25 on Feb 2
+  const b = (e, d) => { const r = behind(c, e, d); return [r.behind_cents, r.weeks_behind, r.behind_since]; };
+  assert.deepEqual(b([], '2027-02-01'), [0, 0, null]);                         // tonight isn't late yet
+  assert.deepEqual(b([], '2027-02-02'), [3500, 1, '2027-02-01']);              // admin + fee on one night is one week
+  assert.deepEqual(b([], '2027-03-01'), [6000, 2, '2027-02-01']);
+  assert.deepEqual(b([pay(4000)], '2027-03-01'), [2000, 1, '2027-02-02']);     // part paid still counts
+  assert.deepEqual(b([pay(9000)], '2027-03-01'), [0, 0, null]);
+  assert.deepEqual(b([pay(3500), { ...pay(500), entry_type: 'refund' }], '2027-02-02'), [500, 1, '2027-02-01']);
+  assert.deepEqual(behind(charge([s(3, 1)]).get(3), [], '2027-03-01').weeks_behind, 0); // pro bono
 });
 test('settings: junk reads as off and zero', () => {
   assert.deepEqual(readFees({ fees: { enabled: 'yes', green_fee_cents: -5, prize_cents: 1.5, pro_bono_player_ids: [1, 1, 'x'] } }),
